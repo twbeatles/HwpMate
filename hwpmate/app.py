@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -191,6 +193,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="변환 실패 시 재시도 횟수 (0~3, 기본값: 1).",
     )
     parser.add_argument(
+        "--timeout",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="CLI 전체 실행 제한 시간(초). 0은 제한 없음(기본).",
+    )
+    parser.add_argument(
         "--pdf-export-mode",
         default="saveas_first",
         choices=["saveas_first", "print_to_pdf_ex_first"],
@@ -223,7 +232,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--update-expected-size", default=0, type=int, help=argparse.SUPPRESS
     )
     parser.add_argument("--update-result-file", default="", help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.timeout < 0:
+        parser.error("--timeout은 0 이상의 초 단위 정수여야 합니다.")
+    return args
 
 
 def _run_smoke(args: argparse.Namespace) -> int:
@@ -232,6 +244,10 @@ def _run_smoke(args: argparse.Namespace) -> int:
         "version": VERSION,
         "pywin32_available": PYWIN32_AVAILABLE,
     }
+    if not PYWIN32_AVAILABLE:
+        result.update(status="error", error="한글 COM에 필요한 pywin32 모듈을 로드할 수 없습니다.")
+        _print_json_line(result, output_path=args.smoke_output)
+        return 1
     try:
         import cryptography  # noqa: F401
 
@@ -567,6 +583,41 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
     return 0 if summary.failed_count == 0 and summary.canceled_count == 0 else 1
 
 
+def _run_timed_cli(args: argparse.Namespace, argv: list[str]) -> int:
+    from .mcp.runner import cleanup_owned_hwp_processes, terminate_cli_process_tree
+
+    _ensure_cli_console_output()
+    _ensure_cli_printable_output()
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command.append(str(Path(__file__).resolve().parent.parent / "hwptopdf-hwpx_v4.py"))
+    with tempfile.TemporaryDirectory(prefix="hwpmate-cli-") as directory:
+        owned_pids = Path(directory) / "owned-pids.json"
+        command.extend([*argv, "--timeout=0", f"--owned-pids-file={owned_pids}"])
+        try:
+            process = subprocess.Popen(
+                command, env=clean_bootloader_env(),
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except OSError as exc:
+            return _cli_error(f"시간 제한 변환 프로세스를 시작하지 못했습니다: {exc}")
+        try:
+            return process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            print(f"[오류] CLI 변환 제한 시간 초과 ({args.timeout}초)", file=sys.stderr)
+            exit_code = 124
+        except KeyboardInterrupt:
+            print("[경고] 사용자가 CLI 변환을 취소했습니다.", file=sys.stderr)
+            exit_code = 130
+        terminate_cli_process_tree(process)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            logger.warning("CLI 자식 프로세스의 종료를 확인하지 못했습니다: PID=%s", process.pid)
+        cleanup_owned_hwp_processes(owned_pids)
+        return exit_code
+
+
 def handle_exception(exc_type, exc_value, exc_traceback) -> None:
     """글로벌 예외 핸들러."""
     if issubclass(exc_type, KeyboardInterrupt):
@@ -591,7 +642,8 @@ def handle_exception(exc_type, exc_value, exc_traceback) -> None:
 def main(argv: list[str] | None = None) -> int:
     """메인 함수."""
     sys.excepthook = handle_exception
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    supplied_args = sys.argv[1:] if argv is None else argv
+    args = _parse_args(supplied_args)
 
     if args.apply_update:
         return _run_apply_update(args)
@@ -615,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if state == "ready" else 1
 
     if args.input:
+        if args.timeout:
+            return _run_timed_cli(args, supplied_args)
         return _run_cli_conversion(args)
 
     if not PYWIN32_AVAILABLE:

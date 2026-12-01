@@ -36,6 +36,7 @@ class FileScanWorker(QThread):
         }
         self.batch_size = max(1, int(batch_size))
         self._cancel_requested = False
+        self.scan_errors: list[OSError] = []
 
     def cancel(self) -> None:
         self._cancel_requested = True
@@ -58,6 +59,7 @@ class FileScanWorker(QThread):
                     include_sub=self.include_sub,
                     allowed_exts=self.allowed_exts,
                     cancel_checker=lambda: self._cancel_requested,
+                    on_error=self.scan_errors.append,
                 ):
                     if self._cancel_requested:
                         break

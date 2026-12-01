@@ -169,6 +169,9 @@ def execute_task(
         return runtime_warnings
 
     task.status = "진행중"
+    set_pdf_overwrite = getattr(converter, "set_pdf_overwrite", None)
+    if options.format_type == "PDF" and callable(set_pdf_overwrite):
+        set_pdf_overwrite(options.overwrite)
     success = False
     error: str | None = None
     reconnected = False

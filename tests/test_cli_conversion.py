@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import pytest
@@ -56,6 +57,50 @@ def test_parse_args_cli() -> None:
     assert args.output == "out_dir"
     assert args.recursive is True
     assert args.overwrite is True
+
+
+def test_timeout_supervisor_uses_private_pid_file_and_reports_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from hwpmate import app
+    from hwpmate.mcp import runner
+
+    calls: list = []
+
+    class Child:
+        def wait(self, timeout):
+            if timeout == 2:
+                raise subprocess.TimeoutExpired(["hwpmate"], timeout)
+            return 1
+
+    child = Child()
+
+    def spawn(command, **_):
+        assert command[-2] == "--timeout=0"
+        pids_path = Path(command[-1].split("=", 1)[1])
+        assert pids_path.parent.exists()
+        calls.append(pids_path)
+        return child
+
+    monkeypatch.setattr(app.subprocess, "Popen", spawn)
+    monkeypatch.setattr(runner, "terminate_cli_process_tree", lambda process: calls.append(process))
+    monkeypatch.setattr(runner, "cleanup_owned_hwp_processes", lambda path: calls.append(path))
+    assert app.main(["--input", "example.hwp", "--timeout", "2"]) == 124
+    assert calls[1:] == [child, calls[0]]
+    assert "제한 시간 초과" in capsys.readouterr().err
+
+
+def test_smoke_fails_when_win32_import_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hwpmate import app
+
+    reports: list[dict] = []
+    monkeypatch.setattr(app, "PYWIN32_AVAILABLE", False)
+    monkeypatch.setattr(app, "_print_json_line", lambda result, **_: reports.append(result))
+    assert app.main(["--smoke"]) == 1
+    assert reports[0]["status"] == "error"
+    assert reports[0]["pywin32_available"] is False
 
 
 def test_cli_conversion_file_not_found() -> None:

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import struct
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -864,12 +866,24 @@ def test_compat_saveas_falls_back_when_first_call_produces_no_file(tmp_path: Pat
     assert converter.last_export_method == "saveas_2"
 
 
-def test_convert_file_hwpx_accepts_zip_and_rejects_ole2(tmp_path: Path) -> None:
+def test_convert_file_hwpx_requires_document_structure(tmp_path: Path) -> None:
     source = tmp_path / "sample.hwp"
     source.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
 
     ok_out = tmp_path / "ok.hwpx"
-    ok_conv = build_converter(FakeHwp(output_content=b"PK\x03\x04hwpx"))
+    archive = BytesIO()
+    with ZipFile(archive, "w") as zipped:
+        zipped.writestr("mimetype", "application/hwp+zip")
+        zipped.writestr("Contents/header.xml", "<head/>")
+        zipped.writestr("Contents/section0.xml", "<sec/>")
+        zipped.writestr("Contents/content.hpf", """
+            <package><manifest>
+              <item id="header" href="Contents/header.xml"/>
+              <item id="section0" href="Contents/section0.xml"/>
+            </manifest><spine><itemref idref="header"/><itemref idref="section0"/></spine>
+            </package>
+        """)
+    ok_conv = build_converter(FakeHwp(output_content=archive.getvalue()))
     success, error = ok_conv.convert_file(source, ok_out, "HWPX")
     assert success is True, error
 
@@ -881,3 +895,75 @@ def test_convert_file_hwpx_accepts_zip_and_rejects_ole2(tmp_path: Path) -> None:
     assert success2 is False
     assert error2 is not None and "HWP/OLE2" in error2
     assert not bad_out.exists()
+
+    for data in (b"PK\x03\x04hwpx", archive.getvalue()[:-16]):
+        broken = build_converter(FakeHwp(output_content=data))
+        success, error = broken.convert_file(source, bad_out, "HWPX")
+        assert not success and error and "ZIP/문서 구조" in error
+        assert not bad_out.exists()
+
+
+@pytest.mark.parametrize("mode", ["saveas_first", "print_to_pdf_ex_first"])
+@pytest.mark.parametrize("failure", ["invalid", "cancel", "collision"])
+def test_failed_pdf_export_preserves_existing_or_competing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, failure: str
+) -> None:
+    from hwpmate.services.hwp_converter import converter as converter_impl
+
+    monkeypatch.setattr(converter_impl, "DOCUMENT_LOAD_DELAY", 0)
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source document")
+    output = tmp_path / "a.pdf"
+    prior = b"%PDF-1.4\nprevious"
+    output.write_bytes(prior)
+    canceled = False
+
+    def produce(path: str) -> None:
+        nonlocal canceled
+        Path(path).write_bytes(b"broken" if failure == "invalid" else b"%PDF-1.4\nnew")
+        assert Path(path) != output
+        if failure == "cancel":
+            canceled = True
+        if failure == "collision":
+            output.write_bytes(b"independent external update")
+
+    class FakePdf(FakeHwp):
+        def SaveAs(self, path, format_name, options=None):
+            produce(path)
+            return True
+
+    def print_pdf(_hwp, path, **_):
+        produce(path)
+        return True, "print_to_pdf_ex"
+
+    monkeypatch.setattr(converter_impl, "try_export_pdf_via_print_to_pdf_ex", print_pdf)
+    engine = build_converter(FakePdf())
+    engine.pdf_export_mode = mode
+    success, _ = engine.convert_file(source, output, "PDF", cancel_check=lambda: canceled)
+    assert not success
+    assert output.read_bytes() == (b"independent external update" if failure == "collision" else prior)
+    assert source.read_bytes() == b"source document"
+    assert set(tmp_path.iterdir()) == {source, output}
+
+
+def test_html_requires_changed_body_and_reports_actual_htm(tmp_path: Path) -> None:
+    class FakeHtml(FakeHwp):
+        def SaveAs(self, path, format_name, options=None):
+            output = Path(path)
+            output.with_suffix(".css").write_text("body {}", encoding="utf-8")
+            if self.write_output:
+                output.with_suffix(".htm").write_text("<html>body</html>", encoding="utf-8")
+            return True
+
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / "a.html"
+    engine = build_converter(FakeHtml(write_output=False))
+    success, error = engine.convert_file(source, output, "HTML")
+    assert not success and error and "HTML 본문" in error
+    assert not output.with_suffix(".css").exists()
+
+    engine = build_converter(FakeHtml())
+    assert engine.convert_file(source, output, "HTML") == (True, None)
+    assert engine.last_output_size == output.with_suffix(".htm").stat().st_size
+    assert set(engine.last_created_files) == {output.with_suffix(".htm"), output.with_suffix(".css")}

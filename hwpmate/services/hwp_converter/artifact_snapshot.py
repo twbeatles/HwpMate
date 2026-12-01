@@ -8,7 +8,7 @@ from struct import error as StructError
 
 import olefile
 
-from ..artifact_policy import iter_candidate_artifact_paths
+from ..artifact_policy import is_valid_hwpx_file, iter_candidate_artifact_paths
 
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HWP3_MAGIC = b"HWP Document File"
@@ -69,6 +69,8 @@ def validate_document_signature(path: Path, format_type: str) -> str | None:
         )
     if not header.startswith(ZIP_MAGIC):
         return f"유효한 HWPX 문서가 아닙니다 (매직 시그니처 검사 실패): {path.name}"
+    if not is_valid_hwpx_file(path):
+        return f"유효한 HWPX 문서가 아닙니다 (ZIP/문서 구조 검사 실패): {path.name}"
     return None
 
 

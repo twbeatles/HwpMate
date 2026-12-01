@@ -47,24 +47,34 @@ jobs:
           if (-not $env:HWPMATE_UPDATE_PUBLIC_KEY_B64) { throw "HWPMATE_UPDATE_PUBLIC_KEY_B64 is required" }
           if (-not $env:HWPMATE_UPDATE_PRIVATE_KEY_B64) { throw "HWPMATE_UPDATE_PRIVATE_KEY_B64 is required" }
           python scripts/verify_update_release_key.py
+          if ($LASTEXITCODE -ne 0) { throw "Update signing key verification failed" }
           $version = '${{ github.ref_name }}'.TrimStart('v')
           if ($version -notmatch '^\d+(\.\d+)*$') { throw "Tag must use vX.Y.Z: $env:GITHUB_REF_NAME" }
           $configuredVersion = (python -c "from hwpmate.constants import VERSION; print(VERSION)").Trim()
           if ($configuredVersion -ne $version) { throw "Tag $version does not match hwpmate.constants.VERSION $configuredVersion" }
-          pyinstaller --clean hwp_converter.spec
-          $source = Get-ChildItem dist -Filter '*.exe' | Select-Object -First 1
-          if ($null -eq $source) { throw 'PyInstaller did not create an EXE' }
+          pyinstaller --clean --noconfirm hwp_converter.spec
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed: $LASTEXITCODE" }
+          $source = Join-Path $PWD "dist/HWP변환기_v$version.exe"
+          if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Build did not produce $source" }
           $artifact = Join-Path $PWD "dist/HwpMate-v$version.exe"
-          Copy-Item -LiteralPath $source.FullName -Destination $artifact -Force
-          & $artifact --smoke
-          if ($LASTEXITCODE -ne 0) { throw "Frozen smoke check failed: $LASTEXITCODE" }
+          Copy-Item -LiteralPath $source -Destination $artifact -Force
+          $smokePath = Join-Path $env:RUNNER_TEMP "smoke-v$version.json"
+          $smoke = Start-Process -FilePath $artifact -ArgumentList '--smoke', '--smoke-output', ('"{0}"' -f $smokePath) -WindowStyle Hidden -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Frozen smoke check failed: $($smoke.ExitCode)" }
+          $smokeResult = Get-Content -LiteralPath $smokePath -Raw | ConvertFrom-Json
+          if ($smokeResult.status -ne 'ok' -or $smokeResult.version -ne $version -or -not $smokeResult.pywin32_available) {
+            throw "Unexpected frozen smoke result for version $version"
+          }
+          Write-Host "Frozen smoke passed for $version"
           $artifactUrl = "https://github.com/twbeatles/HwpMate/releases/download/v$version/HwpMate-v$version.exe"
           python scripts/build_update_manifest.py --version $version --artifact $artifact --artifact-url $artifactUrl --output "$env:RUNNER_TEMP/latest.json"
+          if ($LASTEXITCODE -ne 0) { throw "Update manifest signing failed" }
           "ARTIFACT=$artifact" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: HwpMate ${{ github.ref_name }}
           files: |
             ${{ env.ARTIFACT }}
             ${{ runner.temp }}/latest.json

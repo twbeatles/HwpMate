@@ -452,6 +452,22 @@ def cleanup_update_backups(
             continue
 
 
+def _verify_staged_update(path: Path, expected_size: int | None, expected_sha256: str | None) -> None:
+    if expected_size is not None and path.stat().st_size != int(expected_size):
+        raise ValueError("교체 전 업데이트 파일 크기가 일치하지 않습니다.")
+    if expected_sha256 is not None:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest().lower() != str(expected_sha256).strip().lower():
+            raise ValueError("교체 전 업데이트 파일 해시가 일치하지 않습니다.")
+
+
+def _same_update_volume(staged: Path, target_dir: Path) -> bool:
+    return staged.stat().st_dev == target_dir.stat().st_dev
+
+
 def apply_staged_update(
     *,
     target: str | Path,
@@ -482,15 +498,34 @@ def apply_staged_update(
                 status=UPDATE_STATUS_FAILED,
             ) from exc
     _validate_apply_paths(target_path, staged_path, backup_path)
-    if expected_size is not None and staged_path.stat().st_size != int(expected_size):
-        raise ValueError("교체 전 업데이트 파일 크기가 일치하지 않습니다.")
-    if expected_sha256 is not None:
-        digest = hashlib.sha256()
-        with open(staged_path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest().lower() != str(expected_sha256).strip().lower():
-            raise ValueError("교체 전 업데이트 파일 해시가 일치하지 않습니다.")
+    _verify_staged_update(staged_path, expected_size, expected_sha256)
+    if _same_update_volume(staged_path, target_path.parent):
+        _swap_verified_update(target_path, staged_path, backup_path, smoke_runner, replace_attempts, replace_delay)
+        return
+
+    # Copy and verify before moving the installed executable out of the way.
+    with tempfile.TemporaryDirectory(prefix=".hwpmate-update-", dir=target_path.parent) as directory:
+        local_stage = Path(directory) / "update.exe"
+        with staged_path.open("rb") as source, local_stage.open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
+        _verify_staged_update(local_stage, staged_path.stat().st_size if expected_size is None else expected_size, expected_sha256)
+        _swap_verified_update(target_path, local_stage, backup_path, smoke_runner, replace_attempts, replace_delay)
+    try:
+        staged_path.unlink()
+    except OSError:
+        pass
+
+
+def _swap_verified_update(
+    target_path: Path,
+    staged_path: Path,
+    backup_path: Path,
+    smoke_runner: Callable[[Path], bool] | None,
+    replace_attempts: int,
+    replace_delay: float,
+) -> None:
 
     # 실행 중인 exe 는 덮어쓰기·삭제가 막혀도 이름 변경은 되므로,
     # 설치본→백업→새 파일→설치본 순서의 이동 2회로 교체한다.

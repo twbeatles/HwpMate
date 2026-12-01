@@ -52,9 +52,12 @@ canceled | interrupted | rejected_busy | expired`.
 
 ## hwpmate_validate_artifacts (읽기)
 
-`{job_id}` → `{checked, verified, invalid: [{path, reasons}], all_verified}`.
-성공 항목의 존재·크기·확장자·매직 서명(PDF `%PDF-`, DOCX/ZIP `PK..`, HWP OLE 등)을
-확인한다. 시각 동일성은 보증하지 않는다.
+`{job_id}` → `{checked, verified, invalid: [{path, reasons}], all_verified, verification_state}`.
+성공 항목을 대상으로 존재·크기·확장자·형식 서명을 검사한다. HWPX는 ZIP과 문서 구조도 확인한다. HTML은 본문을 검사하고 보조 파일은 존재 여부와 크기를 확인한다. 검증 결과는 출력의 파일 형식과 구성에 대한 점검이다.
+
+`verification_state`는 `verified`, `failed`, `no_artifacts` 중 하나다. 검증 대상이 없으면 `checked=0`, `all_verified=false`, `verification_state=no_artifacts`다.
+
+새 HTML 리포트와 작업 결과에는 파일 경로별 `artifact_roles`가 포함된다. `primary`는 HTML 본문, `auxiliary`는 보조 파일이다. 이 필드가 없는 기존 이력도 읽을 수 있다.
 
 ## Resources / Prompts
 

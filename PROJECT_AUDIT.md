@@ -1,404 +1,235 @@
 # Project Audit
 
-- **대상:** HwpMate v9.2.4 (`main` @ `4a5cc57`)
-- **감사일:** 2026-11-07
-- **범위:** 기능 구현·런타임 안정성 (코드 수정 없음)
-- **조치:** 2026-11-07 같은 날 v9.2.5에서 모든 이슈·기능 공백·문서 불일치를 수정했습니다. 결과는 [§10 수정 결과](#10-수정-결과-2026-11-07)에 있습니다. §1~§9는 수정 전 감사 당시 기준입니다.
-- **이전 감사:** 2026-10-22 감사본(MCP 중심, ISSUE-001~005)은 v9.2.4에서 조치되었고 git 이력(`9a5cf31`)에 남아 있습니다. 이번 감사는 그때 변경분 위주로만 본 **GUI·CLI 변환 엔진, 산출물 판정, 프로세스 소유권, 업데이트·종료 흐름**을 중심으로 다시 봤습니다.
-
----
+- 감사 대상은 HwpMate v9.2.5의 `main` 커밋 `e827603`이다.
+- 감사일은 2026-12-01(KST)이다.
+- 이 문서는 2026-11-07 감사와 조치 기록을 갱신한다. 이전 문서는 Git 이력의 `e827603:PROJECT_AUDIT.md`에서 확인할 수 있다.
+- §1~§9의 이슈와 평가는 감사 시점의 소스를 기준으로 한다. 후속 변경과 검증 결과는 [개선 적용 현황](#개선-적용-현황-2026-12-01)에 기록했다.
 
 ## 1. Executive Summary
 
-### 전체 상태
+HwpMate는 GUI와 CLI가 백업, 출력 충돌 처리, COM 내보내기, 재시도 로직을 공유한다. 원본 확장자 보호, COM 소유 PID 확인, 서명 검증과 업데이트 롤백, 설정·리포트의 원자적 쓰기를 구현하고 있다. 기본 테스트는 411개 통과, 1개 건너뜀이다. 실제 한글과 배포 환경에서의 검증은 별도로 필요하다.
 
-코드베이스는 성숙하고 방어적입니다. 원본 보호(`.hwp/.hwpx` 덮어쓰기 금지), 실패 산출물 정리 시 "이전에 있던 파일은 지우지 않음" 원칙, 원자적 설정·리포트 쓰기, Ed25519 서명 업데이트와 롤백, 단일 인스턴스 잠금이 일관되게 적용되어 있습니다. 테스트 359개가 통과하고 pyright 오류는 0개입니다. 이전 감사의 MCP 이슈 5건은 모두 회귀 테스트와 함께 고쳐진 상태입니다.
+**전체 위험도는 High다.** 덮어쓰기 중 내보내기에 실패하면 기존 PDF가 사라질 수 있다. MCP에서는 여러 클라이언트가 기본 작업 디렉터리를 공유하면 중복 접수와 작업 상태 불일치가 발생하며, 작업이 큐에 있는 동안 바뀐 문서가 재승인 없이 변환에 전달된다.
 
-### 전체 위험도: **Low ~ Medium**
+| 먼저 볼 문제 | 우선순위 | 신뢰도 |
+| --- | --- | --- |
+| [ISSUE-001] 실패한 PDF 덮어쓰기가 기존 산출물을 없앰 | High | Confirmed |
+| [ISSUE-002] MCP 서버가 작업 디렉터리를 공유할 때 멱등성과 복구 상태가 깨짐 | High | Confirmed |
+| [ISSUE-003] MCP에서 제출 후 변경된 문서를 실행 직전에 차단하지 못함 | Medium | Confirmed |
+| [ISSUE-004] HTML 본문 없는 변환은 성공하고, 정상 보조 파일은 MCP 검증에서 실패함 | Medium | Confirmed |
+| [ISSUE-005] 잘린 ZIP 헤더만 있는 HWPX도 성공 처리됨 | Medium | Confirmed |
 
-데이터를 파괴하는 경로는 찾지 못했습니다. 남은 문제는 **한글 프로세스 수명 관리**에 몰려 있습니다. 어떤 프로세스를 "앱 소유"로 볼지, 그리고 한글이 죽은 뒤 어떻게 복구할지입니다.
-
-### 가장 중요한 문제
-
-| # | 문제 | 우선순위 | 신뢰도 |
-|---|------|---------|--------|
-| ISSUE-001 | 소유 PID를 "초기화 전후 PID 차집합"으로 판정해, 그 사이에 사용자가 연 한글을 앱 소유로 오인 → 사용자 창 반복 숨김·강제 종료·MCP 자동 종료 대상 | Medium | Likely |
-| ISSUE-002 | 배치 중 한글 프로세스가 죽으면 다시 연결하지 않아, 다음 재순환(최대 199건 뒤)까지 남은 파일이 모두 실패 | Medium | Likely |
-| ISSUE-003 | 이미지/HTML 보조 산출물 판정이 너무 넓어, 이름이 비슷한 형제 폴더·파일을 충돌로 오인해 출력 이름이 불필요하게 바뀜 | Low | Confirmed (재현) |
-| ISSUE-004 | CLI "건너뜀만 있는" 경로에서 `--report` 저장이 실패하면 처리되지 않은 traceback으로 끝남 | Low | Confirmed (재현) |
-
-### 데이터 손상/유실 가능성
-
-- **원본 문서:** 손상·유실 경로를 찾지 못했습니다. `cleanup()`·실패 경로 모두 `Clear(1)`(저장 안 함)만 쓰고, 출력 경로가 기존 `.hwp/.hwpx`이면 덮어쓰기 설정과 무관하게 새 이름을 씁니다(`task_planner._blocks_output_path`).
-- **기존 산출물:** `remove_new_attempt_artifacts`는 시도 전에 있던 파일은 지우지 않습니다. 덮어쓰기 모드에서 PDF 매직 검증에 실패한 "변경된" 파일만 지우는데, 이건 이미 한글이 덮어쓴 뒤라 추가 유실이 아닙니다.
-- **사용자의 다른 한글 문서:** ISSUE-001의 조건이 맞으면 사용자가 따로 연 한글 프로세스가 강제 종료되어 **저장하지 않은 편집 내용이 사라질 수 있습니다.** GUI에서는 확인 창을 거치지만, MCP timeout 정리 경로에서는 확인 없이 자동으로 종료됩니다.
-
-### 가장 먼저 수정해야 할 영역
-
-`HWPConverter.initialize`의 소유 프로세스 판정(ISSUE-001)과 COM 연결 끊김 복구(ISSUE-002)입니다. 둘 다 `hwpmate/services/hwp_converter/converter.py`와 `workers/conversion_worker/task_runner.py`에 있어 함께 손보기 좋습니다.
-
----
+데이터 유실은 **이미 존재하던 PDF 산출물**에서 재현했다. 변환에 사용한 원본은 유지됐다. 기존 `.hwp`·`.hwpx`는 작업 계획과 실행 직전 보호를 받고, HWP 출력은 임시 폴더에서 검증한 뒤 반영한다. 이번 감사에서는 일반 변환 흐름의 원본 문서 유실을 확인하지 않았다. 우선 PDF 내보내기에 **검증 후 최종 경로 반영**을 적용하고, MCP 작업 저장소 소유권과 실행 직전 입력 검증을 이어서 수정한다.
 
 ## 2. Project Understanding
 
-### 프로젝트 목적
+HwpMate는 Windows 10/11과 한컴오피스 한글 COM을 사용하는 HWP/HWPX 일괄 변환기다. 지원 출력은 PDF, DOCX, HWP/HWPX, HTML, ODT, TXT, RTF, PNG/JPG/BMP/GIF다. 별도로 특정 한글 2022 빌드의 HWP 저장 유지 모드와 서명 기반 자동 업데이트를 제공한다. README와 AGENTS를 확인했다. 루트에 `CLAUDE.md`가 없고, Git의 추적 파일 목록에도 같은 이름의 문서가 없다.
 
-한컴오피스 한글 COM 자동화로 HWP/HWPX를 PDF·DOCX·HWPX·HWP·HTML·ODT·TXT·RTF·이미지로 일괄 변환하는 Windows 전용 도구입니다. GUI(PySide6), 헤드리스 CLI, 로컬 stdio MCP 서버 세 가지 진입점이 같은 변환 실행기를 씁니다.
+| 기능 | 진입점 → 검증·처리 → 저장·결과 |
+| --- | --- |
+| GUI 변환 | [루트 래퍼](hwptopdf-hwpx_v4.py) → [bootstrap](hwpmate/bootstrap.py) → [app.main](hwpmate/app.py#L591) → 관리자·단일 실행 확인 → `MainWindow` → 파일 선택·비동기 폴더 스캔 → [ConversionController.start_conversion](hwpmate/ui/main_window_controllers/conversion/controller.py#L414) → `TaskPlanner`·사전 점검 → `ConversionWorker` → 공통 변환 → 상태 시그널·결과 창·리포트 |
+| CLI 변환 | 같은 래퍼에서 [`--input`](hwpmate/app.py#L362) → 경로·형식·출력 폴더 확인 → `TaskPlanner` → 실행 잠금 → 공통 변환 → CSV/JSON 및 종료 코드. 실행 대상이 없으면 COM 초기화 전에 건너뜀 리포트를 저장할 수 있다. |
+| 공통 변환 | [execute_task](hwpmate/workers/conversion_worker/task_runner.py#L111) → 선택적 원본 백업 → 출력 경로 재할당 → [HWPConverter](hwpmate/services/hwp_converter/converter.py#L347) → COM `Open` → `SaveAs` 또는 PDF 인쇄 → 형식별 산출물 판정 → `Clear(option=1)` → 작업 상태·산출물·재시도 정보 |
+| MCP | [`python -m hwpmate.mcp`](hwpmate/mcp/__main__.py) → [stdio 도구](hwpmate/mcp/server.py#L36) → 경로 정책·쿼터·계획 → 승인·멱등 키 → [JobManager](hwpmate/mcp/jobs.py#L132) → 파일당 CLI 자식 프로세스 → 개별 JSON 리포트 집계 → 상태·결과·산출물 검증 |
+| 업데이트 | [UpdateController](hwpmate/ui/main_window_controllers/update.py#L115) → HTTPS 매니페스트·Ed25519 서명 확인 → 크기·해시 검증 후 스테이징 → 유휴 상태 확인 → 헬퍼·부모 종료 대기 → [교체](hwpmate/services/update_installer.py#L455) → `--smoke` → 재실행 또는 롤백 |
+| HWP 저장 유지 | GUI 메뉴·파일 문맥 메뉴 또는 `--open-hwp-save-mode` → [launch_hwp_save_hook](hwpmate/services/hwp_save_hook.py#L179) → 설치본 해시·같은 Windows 세션의 한글 실행 여부 확인 → 번들 DLL 검증·캐시 → 편집기 실행 → 세션 로그로 시작 및 적용 상태 확인 |
 
-### 주요 Entrypoint
-
-| 진입점 | 경로 | 비고 |
-|--------|------|------|
-| GUI | `hwptopdf-hwpx_v4.py` → `hwpmate.app.main` → `MainWindow` | 관리자 권한 필수, `SingleInstanceLock` |
-| CLI | `main(--input ...)` → `_run_cli_conversion` | 관리자 검사 없음, 같은 잠금 사용 |
-| 업데이트 헬퍼 | `main(--apply-update ...)` → `_run_apply_update` | 스테이징 폴더에 복사된 exe로 실행 |
-| 스모크 | `main(--smoke)` → `_run_smoke` | 업데이트 후 검증에도 사용 |
-| MCP | `python -m hwpmate.mcp` → `mcp/server.py` → `JobManager` → CLI 서브프로세스 | Python 3.11+, 허용 루트 정책 |
-
-### 핵심 모듈
-
-| 모듈 | 책임 |
-|------|------|
-| `services/task_planner.py` | 입력 수집, 출력 경로 계산, 충돌 회피(`allocate_output_path`), 원본 보호 |
-| `services/artifact_policy.py`, `hwp_converter/artifact_snapshot.py` | 산출물 후보·충돌 판정, 변경 감지, 실패 산출물 정리 |
-| `services/hwp_converter/converter.py` | COM 연결, 보안 모듈 등록, Open → (인쇄설정 리셋) → SaveAs/PrintToPDFEx → 산출물 검증, 소유 PID 추적·강제 종료 |
-| `services/hwp_print_settings/` | PDF 이중 엔진, `%PDF` 매직 검사, 불완전 산출물 정리 |
-| `workers/conversion_worker/task_runner.py` | 작업 1건 실행(백업 → 런타임 경로 재할당 → 변환·재시도 → 산출물 재확인), 재순환 |
-| `workers/conversion_worker/worker.py` | GUI용 QThread 래퍼, 200건마다 재순환 |
-| `ui/main_window_controllers/*` | 계획·사전 점검·워커 오케스트레이션, 취소/강제 종료, 종료 처리, 업데이트 |
-| `windows_integration/*` | 소유 PID 창 숨김·전면화, 보안 창 자동 클릭, 「호환 문서」 자동 계속 |
-| `services/update_*.py` | 매니페스트 서명 검증, 다운로드·해시 확인, 이름 변경 방식 교체, 스모크 후 롤백 |
-| `mcp/*` | 정책·계획·job 큐·CLI 실행·리포트 해석·검증 |
-
-### 데이터 저장 방식 (DB 없음)
-
-| 데이터 | 위치 | 쓰기 방식 |
-|--------|------|----------|
-| GUI 설정 | `~/.hwp_converter_config.json` | 임시 파일 → `replace`, 손상 시 `.bak`으로 옮기고 기본값 사용 |
-| 원본 백업 | `<입력 폴더>/backup/{stem}_{timestamp}{ext}` | `copy2`, 파일당 1~100개 보관 |
-| 보안 모듈 | `%LOCALAPPDATA%\HwpMate\security\*.dll` + `HKCU\Software\HNC\Hwp{Automation,Ctrl}\Modules` | SHA-256 검증 후 설치·등록 |
-| 업데이트 | `%LOCALAPPDATA%\HwpMate\updates\` | 스테이징 exe, 결과 JSON(원자적) |
-| 잠금 | `%LOCALAPPDATA%\HwpMate\HwpMate.lock` | `QLockFile` |
-| MCP job | `%LOCALAPPDATA%\HwpMate\mcp\jobs\` | 기록·idempotency 모두 원자적 |
-
-### 외부 의존성
-
-PySide6 6.12.0, pywin32, cryptography, (MCP) `mcp==2.3.0`, 한컴오피스 한글 2018+ COM(`HWPFrame.HwpObject` 등), GitHub Releases(업데이트 매니페스트·아티팩트).
-
-### 핵심 실행 흐름
-
-```
-GUI: 변환 시작(Ctrl+Enter)
-  → ConversionController.start_conversion
-      → (폴더 모드) 스캔 캐시 확보/대기 → validate_output_settings
-      → TaskPlanner.build_tasks → resolve_output_conflicts (계획 시점 이름 할당)
-      → PreflightDialog (차단 오류 시 시작 불가) → _save_settings
-  → ConversionWorker.run (QThread, CoInitialize)
-      → HWPConverter.initialize (보안 모듈 준비 → Dispatch → RegisterModule → 소유 PID 산출)
-      → for task: execute_task
-            → create_backup → allocate_output_path(런타임 재확인) → mkdir
-            → convert_file (호환 문서 자동 응답 스레드 ON)
-                → Open → 인쇄설정 리셋 → SaveAs / PrintToPDFEx → 산출물 스냅샷 비교 → PDF 매직 검증
-                → 실패 시 새로 생긴 산출물만 삭제, Clear(1)
-            → verify_claimed_artifacts
-         200건마다 recycle_converter
-      → task_completed(요약) → finally cleanup(Clear(1), Quit)
-  → on_task_completed → ResultDialog (실패만 재변환 / CSV·JSON 저장)
-
-CLI: --input → TaskPlanner → SingleInstanceLock → HWPConverter → execute_task 루프 → 리포트 → 종료 코드
-MCP: preview → submit(승인 토큰) → JobManager 단일 worker → 입력별 CLI 서브프로세스(--owned-pids-file) → 리포트 해석 → validate
-```
-
----
+- **상태와 저장소.** GUI 실행·계획·스캔 상태는 컨트롤러가 공유하며 변환 상태는 워커 시그널로 전달한다. GUI 설정은 홈 폴더의 `~/.hwp_converter_config.json`에 저장한다. 원본 백업은 문서 옆 `backup/`에 보관한다. MCP 계획은 메모리에 두고 작업·멱등 인덱스·파일별 로그와 리포트는 기본적으로 `%LOCALAPPDATA%/HwpMate/mcp/jobs`에 저장한다. 업데이트와 저장 모듈도 로컬 파일에 단계별 상태를 남긴다. DB와 SQL, DB 마이그레이션은 사용하지 않는다.
+- **외부 의존성.** 런타임은 PySide6, pywin32, cryptography, olefile 및 설치된 한컴오피스에 의존한다. MCP SDK는 별도 의존성이다. PyInstaller의 onefile 배포에 한글 보안 승인 모듈과 저장 유지 DLL을 포함한다. 네트워크에 연결하는 주요 경로는 릴리스 매니페스트 및 업데이트 다운로드다. 업데이트 통신에는 요청 타임아웃이 있고, 다운로드한 실행 파일은 서명된 매니페스트의 크기·해시와 비교한다.
+- **개발 규칙.** 기본 작업 브랜치는 `main`이다. COM 문서 닫기는 `Clear(option=1)`, 액션 `Execute`는 `PrintToPDFEx`로 제한한다. 창 제어·종료는 확인된 COM 소유 PID를 사용한다. DOCX/RTF의 확인 창 자동 계속 순서와 기존 출력 보호가 회귀 검증 대상이다. CI는 Windows/Python 3.15에서 pyright와 기본 pytest를 실행하며, 릴리스 워크플로는 Windows/Python 3.12에서 EXE 스모크를 수행한다.
 
 ## 3. Audit Coverage & Limitations
 
-### 실제 확인한 주요 모듈 (소스 직접 열람)
+| 확인 영역 | 확인한 경로와 보호 로직 |
+| --- | --- |
+| GUI, CLI, 공통 변환 | CodeGraph MCP로 `_confirm_preflight_and_start_worker → ConversionWorker.run → execute_task`, `_run_cli_conversion → execute_task → HWPConverter._convert_file_impl`을 추적했다. `TaskPlanner`의 실행 직전 충돌 처리, 입력 경로, 백업, PDF 폴백, HWP 임시 출력, HWPX 서명, HTML/이미지 보조 산출물, 리포트 쓰기를 확인했다. |
+| COM 수명과 종료 | 초기화·재순환·RPC 재연결, GUI 취소와 종료 대기, `select_com_launched_pids`와 PID별 창 제어, MCP 타임아웃 정리를 확인했다. PID 집합과 COM 런처 필터가 사용자가 평소에 연 한글 창을 대상으로 삼는 범위를 줄인다. |
+| MCP | CodeGraph MCP로 `create_server → JobManager.submit → _run_job → _execute → run_cli`, 결과 조회와 `validate_job_outputs`를 추적했다. 허용 루트·UNC/reparse 정책, 입력 쿼터, 명시적 승인, `shell=False`, 작업 파일, 상태 복구를 확인했다. 사람 승인 자체는 문서에 명시된 대로 MCP 호스트 UI에 의존한다. |
+| 저장·업데이트·별도 편집기 | CodeGraph MCP로 설정 로드·쓰기, 업데이트 헬퍼·교체·롤백, `open_hwp_save_mode → launch_hwp_save_hook → SaveHookSession`을 확인했다. Python 코드, 빌드 설정, 기존 테스트와 함께 인덱스에서 반환하지 않은 루트 래퍼 및 번들 C++의 ReJIT 상태 기록 부분을 직접 확인했다. |
 
-- `services/hwp_converter/converter.py`(전체), `artifact_snapshot.py`, `process_snapshot.py`, `com_types.py`
-- `services/artifact_policy.py`, `services/task_planner.py`, `services/hwp_print_settings/pdf_export.py`
-- `services/hwp_security_module.py`, `services/update_installer.py`(전체), `ui/main_window_controllers/update.py`(적용 흐름)
-- `workers/conversion_worker/{worker,task_runner,backup,summary,protocol}.py`, `workers/file_scan_worker.py`
-- `ui/main_window_controllers/conversion/controller.py`(전체), `lifecycle/controller.py`(전체), `file_selection/controller.py`(구조), `ui/dialogs/{preflight,atomic_io}.py`
-- `app.py`(전체), `app_instance.py`, `config_repository.py`, `path_utils.py`
-- `windows_integration/hwp_dialog_responder.py`, `hwp_window_control.py`(구조)
-- `mcp/jobs.py`(실행·복구 부분), `mcp/runner.py`(실행·PID 정리 부분)
+**실행 근거**
 
-### CodeGraph로 분석한 호출 관계
-
-이번 세션에서는 CodeGraph MCP(`codegraph_explore`)가 정상 동작했습니다.
-
-- `HWPConverter`(11 callers: `app.py`, `conversion_worker/worker.py`, `tools/hwp_com_smoke.py` 등) → `convert_file` → `_convert_file_impl` → `_try_saveas` / `_try_print_to_pdf` / `_artifact_ok` / `_cleanup_failed_artifacts`
-- `ConverterEngine.convert_file` ← `task_runner.execute_task` ← `ConversionWorker.run`, `app._run_cli_conversion` (GUI·CLI 공유 경로 확인)
-- `_terminate_hwp_pids` ← `kill_owned_processes`(GUI 강제 종료), `initialize`(실패 시 고아 정리)
-- `read_owned_pids` / `cleanup_owned_hwp_processes`(`mcp/runner.py:247`) ← `JobManager._execute`(`mcp/jobs.py:420`) ← CLI `_write_owned_pids`(`app.py:416`)
-- Qt 시그널 연결(`worker.task_completed` → `on_task_completed` 등)은 그래프에 충분히 나타나지 않아 파일 열람으로 보완했습니다.
-
-### 실행한 테스트/검증
-
-| 항목 | 결과 |
-|------|------|
-| `.venv` `python -m pytest -q` (Python 3.15.2) | **359 passed, 1 skipped** (110s). 기본 마커 설정상 `com_real`/`gui_real`/`release_vm`은 제외됨 |
-| `pyright .` | **0 errors, 0 warnings** |
-| 재현 스크립트(임시 폴더): `allocate_output_path` + `existing_artifact_conflicts` | PNG: 형제 폴더 `report_2024/` 때문에 `report.png` → `report (1).png`. 스냅샷 후보에 `report_2024/notes.hwp`(원본 문서)·`other.txt` 포함. HTML: `doc_final.html` 때문에 `doc.html` → `doc (1).html`. PDF(대조군): 이름 변경 없음 (ISSUE-003) |
-| 재현: 건너뜀만 있는 폴더 + 디렉터리를 만들 수 없는 `--report` 경로로 CLI 실행 | `FileExistsError` traceback, 종료 코드 1 (ISSUE-004) |
-
-### 확인하지 못한 환경/외부 서비스
-
-- 실제 한글 COM 변환, 한글 프로세스 크래시, PrintToPDFEx 프린터 동작은 이번에 실행하지 않았습니다. ISSUE-001·002는 코드 흐름에 근거한 판단입니다.
-- 관리자 권한 GUI 수동 조작(드롭, 강제 종료, 결과 창), 실제 서명 업데이트 교체, GitHub 네트워크 경로는 실행하지 않았습니다.
-- 저장소 규칙 파일 `CLAUDE.md`/`AGENTS.md`는 `.gitignore` 대상이고 이 작업 트리에 없어서 확인하지 못했습니다. README와 `PROJECT_STRUCTURE_ANALYSIS.md`, 이전 감사본으로 대신했습니다.
-
-### 반증되어 이슈에서 제외한 후보
-
-| 후보 | 제외 이유 |
-|------|----------|
-| 덮어쓰기 모드 + PDF 검증 실패 시 기존 PDF 삭제 | 삭제는 "시도 중 바뀐" 파일만 대상이며, 한글이 이미 덮어쓴 뒤라 추가 유실이 아닙니다. 스냅샷과 같으면 지우지 않습니다(`remove_incomplete_output`). |
-| 실패 정리가 형제 폴더의 원본 `.hwp`를 지울 수 있음 (ISSUE-003의 스냅샷 확대) | `remove_new_attempt_artifacts`는 시도 전에 있던 경로를 절대 지우지 않습니다. 원본은 시도 전부터 있으므로 삭제되지 않습니다. |
-| 결과 창(`dialog.exec()`) 중첩 이벤트 루프 안에서 `finished`가 처리되어 상태가 꼬임 | `on_worker_finished`가 끝나기 전에는 `is_converting=True`라 "실패만 재변환"이 막히고, 끝난 뒤에는 새 워커가 정상 시작됩니다. 동시에 두 워커가 뜨는 경로는 없습니다. |
-| 종료 요청 후 워커 종료 시 `close`가 두 번 호출됨 | 두 번째 `close_event`는 설정을 다시 저장할 뿐 부작용이 없습니다. |
-| 자동 응답 스레드가 `owned_pids`를 복사하는 중 UI 스레드가 수정해 `RuntimeError` | `_run` 루프가 예외를 삼키고 다음 주기에 다시 시도합니다. |
-| 보안 DLL 교체가 실행 중 한글에 잠겨 실패 | `OSError` 시 무결성을 확인한 기존 설치본을 씁니다. |
-| 재순환 시 이전 한글이 아직 종료 중이라 새 PID 계산이 틀림 | 종료 중인 프로세스는 `before_pids`에 들어가 소유 집합에서 빠집니다(누락 방향이라 안전). |
-| 이전 감사 ISSUE-001~005 및 §5 조치 회귀 | 관련 코드(`ELEVATION_REQUIRED`, 문자열 루트 감싸기, `taskkill /T`, 남은 입력 `미실행` 기록, TOML 오류 종료 코드 2, `recheck_input`, idempotency 원자 쓰기)가 유지되고 회귀 테스트가 통과합니다. |
-
-### 분석상의 한계
-
-- 한글 COM의 실제 반환값·프로세스 생성 방식(예: 사용자가 연 문서가 자동화 인스턴스에 붙는지)은 버전마다 다를 수 있어 ISSUE-001의 발생 빈도를 정량화하지 못했습니다.
-- 테마·토스트·위젯 등 표시 전용 UI 코드는 기능 영향이 작아 깊게 보지 않았습니다.
-
----
+- `.venv\Scripts\pyright.exe .`은 오류·경고·정보 모두 0건이었다.
+- `.venv\Scripts\python.exe -m pytest -p no:cacheprovider`를 Windows ARM64, Python 3.15.2, PySide6 6.12.0, `QT_QPA_PLATFORM=offscreen`에서 실행했다. 기존 환경에는 선언된 필수 의존성 `olefile`이 없어 처음에는 10개 수집 오류가 났다. `olefile==0.47`만 저장소 밖 임시 디렉터리에 설치해 `PYTHONPATH`로 연결하고 다시 실행했다. 결과는 **411 passed, 1 skipped (111.44초)**였다. 건너뛴 테스트는 심볼릭 링크 생성 권한이 필요했다.
+- 임시 문서와 모의 COM·CLI로 기존 PDF 소실, 잘린 HWPX의 성공 판정, 본문 없는 HTML 및 정상 HTML 리소스 검증 실패, 공유 상태 디렉터리에서 MCP 중복 제출과 잘못된 복구, 제출 후 변경된 입력의 CLI 전달, pywin32 누락 시 스모크 성공을 확인했다. 별도 검증 코드는 표준 입력으로 실행했고 표본 파일은 임시 폴더에 생성했다. 테스트 중 앱의 기본 로거가 사용자 프로필의 기존 진단 로그에 항목을 기록했다.
+- 기본 pytest의 마커 정책대로 `com_real`, `gui_real`, `release_vm` 시나리오는 실행하지 않았다. 실제 한글의 버전별 내보내기·레이아웃·대화상자, 관리자 권한 GUI, 프린터 및 실행 파일 교체, 두 물리 볼륨 간 업데이트, GitHub 릴리스 다운로드는 미검증이다. Linux/macOS 변환은 제품 지원 범위 밖이며, 해당 환경의 MCP 기능 안내·오류 응답은 실행하지 않았다.
+- CodeGraph 인덱스는 v1.6.4 추출 규칙 29, 실행 엔진은 v1.6.7 규칙 30이다. 인덱스를 재생성하지 않았다. Qt 시그널, COM 동적 호출, 서브프로세스 경계와 동명이 있는 `legacy/` 결과는 진입점과 현재 소스로 대조했다. 레거시 경로는 현행 진입점에서 호출되는 근거가 없어 운영 이슈에서 제외했다.
 
 ## 4. High-Risk Issues
 
-### [ISSUE-001] 소유 한글 프로세스를 "초기화 전후 PID 차집합"으로만 판정해 사용자 한글을 앱 소유로 오인할 수 있음
+### [ISSUE-001] PDF 덮어쓰기 실패로 기존 산출물 유실
 
-- **위치:** `hwpmate/services/hwp_converter/converter.py` / `HWPConverter.initialize` (`:108` `before_pids`, `:159-162` `owned_pids = after_pids - before_pids`)
-- **우선순위:** Medium
-- **신뢰도:** Likely (코드 근거 명확, 실제 경쟁 재현은 하지 않음)
-- **문제:** `Dispatch` 직전 스냅샷과 `RegisterModule`·`SetMessageBoxMode`·`sleep(0.2)` 이후 스냅샷의 차이에 있는 **모든** `Hwp.exe`/`HwpCtrl.exe`를 앱 소유로 봅니다. 부모 프로세스, 명령줄(COM 서버 실행 인자), 생성 시각 같은 추가 확인이 없습니다.
-- **발생 조건:** 변환 시작 직후(한글 콜드 스타트 시 보통 수 초) 또는 200건마다 있는 재순환 시점에, 사용자가 탐색기에서 `.hwp`를 더블클릭하거나 한글을 직접 실행하는 경우.
-- **영향:**
-  - GUI는 변환 내내 `_poll_hwp_foreground`(`conversion/controller.py:144-169`, 기본 800ms 주기)로 소유 PID의 메인 창을 `hide_hwp_main_windows`로 숨깁니다. **사용자가 연 문서 창이 계속 사라집니다.**
-  - 「강제 종료」(`kill_owned_processes`, 확인 창 있음)가 사용자 한글까지 종료해 **저장하지 않은 편집 내용이 사라질 수 있습니다.**
-  - CLI가 이 PID를 `--owned-pids-file`에 기록하고(`app.py:416`, `:446`), MCP job이 timeout 나면 `cleanup_owned_hwp_processes`(`mcp/runner.py:247`, `jobs.py:420`)가 **확인 없이** 종료합니다.
-  - 「호환 문서」 자동 응답기와 보안 창 자동 클릭도 해당 프로세스 창에 동작합니다(창 제목이 정확히 일치할 때만이라 영향은 작음).
-- **근거:** `initialize`의 차집합 계산 외에 소유 여부를 다시 확인하는 코드가 없습니다. `_terminate_hwp_pids`는 이미지 이름만 다시 확인하고(PID 재사용 방지용), 같은 이름의 사용자 프로세스는 걸러내지 못합니다.
-- **반증 확인:**
-  - 사전 점검 창에 "변환 전 다른 한글 창을 닫는 것을 권장" 문구가 있지만, 변환 **도중** 새로 여는 경우는 막지 못합니다.
-  - 이미 실행 중인 한글은 `before_pids`에 있어 제외됩니다. 문제는 그 시간 창 안에서 **새로** 시작된 프로세스뿐입니다.
-  - GUI 강제 종료는 확인 창을 거치지만, 사용자는 "앱이 띄운 한글만"이라는 안내를 믿고 승인하게 됩니다.
-- **호출/영향 범위:** `initialize` ← `ConversionWorker.run`, `recycle_converter`, `_run_cli_conversion`. `owned_pids` 사용처: `_suppress_hwp_ui_flash`, `_compat_dialog_responder`, `kill_owned_processes`, `engine_status_payload` → `MainWindowState.security_session` → `_poll_hwp_foreground`, CLI `_write_owned_pids` → MCP `cleanup_owned_hwp_processes`.
-- **권장 수정 방향:** 차집합 후보마다 추가 확인을 하세요. (1) 부모 프로세스가 DCOM 런처(`svchost.exe -k DcomLaunch`)인지 확인합니다(`PROCESSENTRY32W.th32ParentProcessID`는 이미 구조체에 있음). (2) 명령줄에 COM 서버 실행 인자(`-Embedding`/`/Automation` 등. 한글 버전별 실측 필요)가 있는지 확인합니다. (3) 후보가 2개 이상이면 소유 집합을 비우고 추적 제한 경고로 내려가는 보수적 정책을 둡니다.
-- **필요한 회귀 테스트:** `_snapshot_hwp_pids`를 `[{100}, {100, 200, 300}]`으로 monkeypatch하고 부모 PID 조회를 200→DcomLaunch, 300→explorer로 fake하면 `owned_pids == {200}`이어야 합니다. 후보 2개가 모두 DCOM이면 정책에 따라 `owned_pids == set()`이고 `process_tracking_warning`이 설정되어야 합니다.
+- **위치** [TaskPlanner._blocks_output_path](hwpmate/services/task_planner.py#L271), [HWPConverter._convert_file_impl](hwpmate/services/hwp_converter/converter.py#L717), [remove_incomplete_output](hwpmate/services/hwp_print_settings/pdf_export.py#L46)
+- **우선순위** High
+- **신뢰도** Confirmed
+- **문제** PDF 엔진이 최종 경로에 직접 쓴다. 실패 시 기존 PDF를 복원할 사본이 없고, 출력 검사가 실패하면 정리 코드가 그 경로를 삭제할 수 있다.
+- **발생 조건** GUI 덮어쓰기 또는 CLI `--overwrite`로 기존 PDF를 대상으로 실행한다. COM이 기존 PDF를 불완전한 내용으로 바꾸고, 유효한 출력으로 폴백하지 못한다.
+- **영향** 변환이 실패하고 이전 결과물까지 없어질 수 있다. 원본 백업에는 이 PDF가 들어 있지 않다.
+- **근거** 임시 폴더의 기존 PDF 검사 통과 표본에 모의 `SaveAs`가 깨진 내용을 쓰고 인쇄 폴백을 실패시켰다. 실제 `execute_task`는 실패를 반환했고 최종 PDF는 없어졌다. 입력 HWP의 바이트는 그대로였다.
+- **반증 확인** 기본 충돌 회피와 HWP/HWPX 확장자 보호는 명시적으로 덮어쓰는 PDF에 적용되지 않는다. 기존 산출물 스냅샷은 메타데이터이며 복구 가능한 사본이 아니다. `remove_new_attempt_artifacts`는 기존 경로를 건너뛰지만 PDF 검사 실패 시 별도의 `remove_incomplete_output`이 먼저 실행된다. 재시도도 이전 PDF를 복원할 수 없다.
+- **호출/영향 범위** CodeGraph의 GUI `ConversionWorker.run`과 CLI `_run_cli_conversion`이 공통 `execute_task`를 거친다. MCP의 CLI 실행 경로는 덮어쓰기를 사용하지 않으므로 기존 PDF 덮어쓰기는 이 두 경로에 해당한다.
+- **권장 수정 방향** 두 PDF 엔진 모두 대상과 같은 볼륨의 임시 경로에 쓰고, 검증된 출력만 최종 경로로 교체한다. 커밋 시점에 충돌·취소를 확인하고 실패한 시도의 임시 출력만 정리한다.
+- **필요한 회귀 테스트** 기존 PDF 바이트를 기록하고 두 엔진 모두 실패, 잘못된 PDF 생성, 커밋 전 취소를 각각 주입한다. 세 조건에서 기존 바이트와 원본이 유지되어야 하며 검증을 통과한 성공 시에만 새 PDF로 교체되어야 한다.
 
-### [ISSUE-002] 배치 도중 한글 프로세스가 죽으면 다시 연결하지 않아 다음 재순환까지 남은 파일이 모두 실패함
+### [ISSUE-002] MCP 작업 저장소를 공유하는 서버에서 중복 접수와 잘못된 복구
 
-- **위치:** `hwpmate/workers/conversion_worker/task_runner.py` / `execute_task`, `hwpmate/workers/conversion_worker/worker.py` / `ConversionWorker.run`, `hwpmate/app.py` / `_run_cli_conversion`
-- **우선순위:** Medium
-- **신뢰도:** Likely (코드 흐름으로 확인, 실제 크래시는 재현하지 않음)
-- **문제:** `convert_file`은 모든 COM 예외를 잡아 `(False, 메시지)`로 돌려줍니다(`converter.py:612-621`). 호출자는 실패 원인을 구분하지 않고 같은 (죽은) COM 객체로 재시도한 뒤 다음 파일로 넘어갑니다. 저장소 전체에 RPC 연결 끊김(`RPC_E_DISCONNECTED`, `RPC_S_SERVER_UNAVAILABLE`)을 감지하는 코드가 없습니다(grep으로 확인). 다시 연결되는 시점은 200건 단위 `recycle_converter`뿐입니다.
-- **발생 조건:** 손상된 문서 때문에 한글이 크래시하거나, 사용자가 작업 관리자로 한글을 종료하거나, 한글이 스스로 종료되는 경우(취소 + 강제 종료는 `cancel_requested`로 루프가 멈추므로 해당 없음).
-- **영향:** 크래시 시점부터 다음 200건 경계까지 최대 199개 파일이 각각 `retry_count + 1`번 실패하고 `RETRY_DELAY_SECONDS`(1초)씩 기다립니다. 결과 리포트에는 원인과 무관한 "RPC 서버를 사용할 수 없습니다" 실패가 대량으로 남습니다. 파일 손상은 없고 「실패만 재변환」으로 복구할 수 있어 Medium으로 분류했습니다. MCP는 입력마다 CLI를 새로 띄우므로 영향이 해당 입력 1건으로 제한됩니다.
-- **근거:** `execute_task`의 재시도 루프(`task_runner.py:136-153`)는 `converter.convert_file`만 다시 부르고, `recycle_converter` 호출은 `worker.py`의 `(idx + 1) % CONVERTER_RECYCLE_BATCH_COUNT == 0` 조건 안에만 있습니다.
-- **반증 확인:** 200건 재순환이 피해 범위를 한정해 주긴 하지만, 작은 배치(예: 150건)에서는 끝까지 복구되지 않습니다. `verify_claimed_artifacts`는 성공 판정만 다시 확인하므로 이 경우와 무관합니다.
-- **호출/영향 범위:** `execute_task` ← `ConversionWorker.run`, `_run_cli_conversion`. `recycle_converter`는 이미 cleanup → 재초기화(3회 재시도)를 구현하고 있어 재사용할 수 있습니다.
-- **권장 수정 방향:** 변환 실패 후 (a) `com_error.hresult`가 연결 끊김 계열이거나 (b) 소유 PID가 하나도 살아 있지 않으면, `recycle_converter`로 즉시 다시 연결하고 현재 파일을 한 번 더 시도하세요. 다시 연결하는 데 실패하면 기존처럼 `fail_pending_tasks`로 중단합니다. 반복 크래시를 일으키는 문서가 무한 재연결을 유발하지 않도록 같은 파일에서는 한 번만 다시 연결합니다.
-- **필요한 회귀 테스트:** fake 엔진이 3번째 파일부터 `com_error(-2147023174)`를 던지고 재초기화 후 정상으로 돌아오게 합니다. 5건 배치에서 기대값은 성공 4~5건, 재연결 1회, 실패 메시지에 원래 오류 보존입니다. 재초기화도 실패하는 경우에는 나머지가 "재순환 실패로 중단" 메시지와 함께 실패 처리되어야 합니다.
+- **위치** [create_server](hwpmate/mcp/server.py#L36), [JobManager 초기화·저장](hwpmate/mcp/jobs.py#L132), [복구·제출](hwpmate/mcp/jobs.py#L268), [기본 작업 폴더](hwpmate/mcp/config.py#L45)
+- **우선순위** High
+- **신뢰도** Confirmed
+- **문제** stdio 서버마다 별도의 메모리 큐, `RLock`, 멱등 인덱스를 만들면서 같은 기본 작업 디렉터리를 사용한다. 서버 시작 시 해당 디렉터리의 `queued`·`running` 상태를 종료한 서버의 기록으로 간주한다.
+- **발생 조건** 같은 Windows 사용자 프로필의 서로 다른 MCP 클라이언트나 세션이 동일한 작업 디렉터리로 서버를 시작한다.
+- **영향** 같은 키와 계획이 별도 job으로 접수되거나, 아직 살아 있는 서버의 작업이 디스크에서 `interrupted`로 바뀔 수 있다. 클라이언트별 상태가 달라지고, 실행 타이밍이 엇갈리면 중복 변환과 백업을 남길 수 있다.
+- **근거** 같은 임시 작업 디렉터리를 쓰는 두 `JobManager`를 먼저 초기화한 뒤 같은 키·계획을 제출했다. 워커만 정지한 상태에서도 서로 다른 job ID가 저장됐다. 세 번째 매니저는 앞선 매니저의 대기 중 작업을 `interrupted`로 불러왔고 기존 매니저는 같은 job을 `queued`로 보았다.
+- **반증 확인** 원자적 JSON 교체는 한 번의 파일 쓰기를 보호한다. 로드된 인덱스의 갱신이나 복구 권한은 프로세스 간에 조율하지 않는다. GUI와 CLI의 `SingleInstanceLock`은 개별 CLI 변환을 막을 수 있으나, MCP 접수·복구 또는 두 CLI가 순차 실행되는 경우의 중복 접수를 막지 않는다.
+- **호출/영향 범위** CodeGraph의 `create_server → JobManager.submit → _start_locked → _run_job` 경로와 job 상태·결과·검증 조회에 해당한다. 단일 서버의 여러 도구 호출은 기존 `RLock`과 큐의 보호를 받는다.
+- **권장 수정 방향** 작업 디렉터리마다 활성 소유자를 한 프로세스로 제한하거나, 작업 상태와 멱등 키를 같은 프로세스 간 트랜잭션으로 처리한다. 활성 소유권을 확보한 뒤에만 중단 기록을 복구한다.
+- **필요한 회귀 테스트** 같은 경로로 stdio 서버 두 개를 실제 시작한다. 같은 멱등 키를 제출했을 때 job이 한 번만 접수되거나 두 번째 서버가 명확히 거절되어야 한다. 새 서버 시작이 첫 서버의 작업 상태를 바꾸지 않아야 하며, 소유자 종료 후에만 미완료 작업이 복구되어야 한다.
 
-### [ISSUE-003] 이미지/HTML 보조 산출물 판정이 형제 폴더·파일까지 포함해 출력 이름이 불필요하게 바뀜
+### [ISSUE-003] 승인 후 바뀐 입력을 MCP가 실행
 
-- **위치:** `hwpmate/services/artifact_policy.py` / `is_artifact_candidate`, `matches_artifact_stem`, `iter_candidate_artifact_paths`
-- **우선순위:** Low
-- **신뢰도:** Confirmed (임시 폴더 재현)
-- **문제:**
-  1. 이미지 형식에서도 **폴더**는 `matches_artifact_stem`(구분자 `_`, `-`, `.`)으로 판정합니다. `report.hwp` 옆에 `report_2024/` 폴더가 있으면 충돌로 보고 `report (1).png`로 이름을 바꿉니다.
-  2. HTML은 **파일**도 같은 규칙이라 `doc_final.html`이 있으면 `doc.html`이 `doc (1).html`이 됩니다.
-  3. 일치하는 폴더 안의 파일은 확장자와 무관하게(원본 `.hwp` 포함) 최대 500개까지 스냅샷 후보에 들어갑니다.
-- **발생 조건:** 덮어쓰기 꺼짐(기본값) + PNG/JPG/BMP/GIF/HTML 형식 + 같은 폴더에 `{stem}_*`, `{stem}-*`, `{stem}.*` 형태의 폴더(이미지) 또는 파일(HTML)이 있는 경우. 계획 시점과 런타임 재할당 모두 해당합니다.
-- **영향:** 산출물이 `(1)` 이름으로 저장되어 사용자가 결과를 찾기 어렵습니다. 3번 때문에 변환 중 그 폴더의 파일이 다른 이유로 바뀌면 한글이 아무것도 만들지 않았어도 "변경된 산출물"로 보고 성공 처리할 수 있습니다(동시 수정이 필요하므로 가능성은 낮음). 원본 삭제는 일어나지 않습니다(§3 반증 참고).
-- **근거:** 재현 스크립트 출력: `PNG conflicts: ['report_2024']`, `PNG snapshot candidates: ['notes.hwp', 'other.txt', 'report.png']`, `PNG allocated: report (1).png`, `HTML allocated: doc (1).html`, 대조군 `PDF allocated: doc.pdf`.
-- **반증 확인:** 이미지 **파일**은 `_IMAGE_PAGE_SUFFIX`로 정확히 제한되어 있어 이 문제가 없고, `backup` 폴더도 제외됩니다. 문제는 폴더 판정과 HTML 파일 판정만 넓다는 점입니다. 한글 2022 실측에서 이미지 저장은 폴더를 만들지 않고(`{stem}001.png` 형식, 코드 주석), HTML은 `PIC*.png`를 같은 폴더에 만듭니다. 따라서 넓은 규칙이 필요한 근거가 코드 안에서는 보이지 않습니다.
-- **호출/영향 범위:** `existing_artifact_conflicts` ← `TaskPlanner._has_existing_output_conflict` ← `allocate_output_path` ← `resolve_output_conflicts`(GUI·CLI·MCP 계획), `execute_task`(런타임). `iter_candidate_artifact_paths` ← `_snapshot_artifacts` ← `convert_file` 성공·실패 판정.
-- **권장 수정 방향:** 한글 버전별 실측 산출물 규칙(이미지: `{stem}NNN.ext` 파일만, HTML: `{stem}.html` + `PIC*` + 한글이 실제로 만드는 보조 폴더 이름)을 정확히 맞추는 화이트리스트로 좁히세요. 폴더 안 중첩 후보에서는 `.hwp/.hwpx`를 제외합니다. 충돌 판정(`for_conflict=True`)에서는 폴더를 제외하는 것만으로도 1번이 해결됩니다.
-- **필요한 회귀 테스트:** `report.hwp` + `report_2024/` 폴더 + PNG + overwrite=False → `report.png` 유지. `doc.hwp` + `doc_final.html` + HTML → `doc.html` 유지. `doc.hwp` + `doc001.png` + PNG → 기존처럼 `doc (1).png`(실제 페이지 충돌은 계속 감지). 스냅샷 후보에 `.hwp`가 없어야 함.
+- **위치** [planner_adapter.get_plan](hwpmate/mcp/planner_adapter.py#L309), [JobManager.submit](hwpmate/mcp/jobs.py#L286), [recheck_input](hwpmate/mcp/jobs.py#L67), [JobManager._execute](hwpmate/mcp/jobs.py#L411)
+- **우선순위** Medium
+- **신뢰도** Confirmed
+- **문제** 미리보기에서 수집한 크기·수정 시각은 제출 시 확인하지만, 실행 전에는 허용 경로와 파일 존재만 다시 확인한다. 입력별 승인 시점 정보가 CLI를 호출하는 경로에 보존되지 않는다.
+- **발생 조건** 제출 후 큐 대기 중이나 다중 문서 작업에서 앞쪽 파일을 처리하는 동안, 허용 루트의 같은 경로에 있는 문서가 수정 또는 교체된다.
+- **영향** 사용자가 미리 본 파일과 실제 산출물의 근거가 되는 파일이 달라진다. 입력이 커지면 미리보기 쿼터도 실제 작업량을 보장하지 못한다.
+- **근거** 임시 HWP를 미리보기·제출한 다음 내용을 바꾸고 실제 `_execute`를 호출했다. 모의 CLI에 변경된 파일의 경로가 전달됐다.
+- **반증 확인** `get_plan`의 `PLAN_STALE`은 미리보기와 제출 사이의 변경을 잡는다. 실행 전 ACL과 reparse 검사는 허용 루트 밖 접근이나 경로 종류를 검사하며 같은 경로의 정상 파일 내용 변경은 거절하지 않는다.
+- **호출/영향 범위** CodeGraph의 MCP 제출 도구에서 `JobManager.submit → _execute → run_cli`까지다. 일반 GUI 및 CLI 변환에 MCP 계획 승인 계약이 적용되지는 않는다.
+- **권장 수정 방향** 입력별 승인 메타데이터를 job에 보존하고 각 CLI 실행 전에 비교한다. 차이가 있으면 해당 항목을 실행하지 않고 `PLAN_STALE`과 새 미리보기 필요 여부를 반환한다. 바이트 동일성까지 계약할 경우 읽기 스냅샷이나 해시의 비용을 따로 검증한다.
+- **필요한 회귀 테스트** 첫 파일의 작업이 차단된 동안 두 번째 파일을 수정한다. 두 번째 CLI가 호출되지 않고 결과에 stale 사유가 남아야 한다. 같은 파일을 그대로 둔 대조 케이스는 정상 실행되어야 한다.
 
-### [ISSUE-004] CLI "건너뜀만 있는" 경로에서 리포트 저장 실패가 traceback으로 끝남
+### [ISSUE-004] HTML 본문과 보조 산출물의 성공 기준이 어긋남
 
-- **위치:** `hwpmate/app.py` / `_run_cli_conversion` (`:390-399`)
-- **우선순위:** Low
-- **신뢰도:** Confirmed (재현)
-- **문제:** 변환 대상이 없을 때는 `_write_cli_report`를 `try` 없이 호출합니다. 변환이 있었던 경로(`:485-490`)는 같은 실패를 `[경고] 결과 저장 실패`로 처리하고 원래 종료 코드를 유지합니다.
-- **발생 조건:** 입력이 모두 목표 형식이라 건너뛰고(예: `--format HWPX`에 `.hwpx`만 있는 폴더), `--report` 경로의 부모를 만들 수 없거나 쓸 수 없는 경우.
-- **영향:** 사용자·스크립트에 Python traceback이 출력되고 종료 코드 1이 됩니다. 성공(0)이어야 할 실행이 실패로 보입니다. MCP는 같은 형식 입력을 계획 단계에서 거르므로 실제 영향은 직접 CLI를 쓰는 경우에 한정됩니다.
-- **근거:** 재현 결과 `FileExistsError: [WinError 183]` traceback, `exit=1`.
-- **반증 확인:** `sys.excepthook = handle_exception`은 로그만 남기고(QApplication이 없어 메시지 상자도 없음) 종료 코드를 바꾸지 않습니다.
-- **호출/영향 범위:** `main` → `_run_cli_conversion` → `_write_cli_report` → `atomic_io.write_results_json/csv`.
-- **권장 수정 방향:** 두 경로의 리포트 저장을 같은 헬퍼로 묶어 `try/except`로 경고만 출력하세요. 종료 코드 정책(리포트 실패를 실패로 볼지)은 README에 명시합니다.
-- **필요한 회귀 테스트:** `tmp_path`에 `a.hwpx`만 두고 `--format HWPX --report <파일로 막힌 경로>/r.json`으로 `main()`을 호출하면, 반환값 0(또는 정한 정책값)이고 stderr에 `결과 저장 실패`가 있으며 traceback은 없어야 합니다.
+- **위치** [artifact_policy.is_artifact_candidate](hwpmate/services/artifact_policy.py#L45), [converter._artifact_ok](hwpmate/services/hwp_converter/converter.py#L663), [validate_job_outputs](hwpmate/mcp/validator.py#L54)
+- **우선순위** Medium
+- **신뢰도** Confirmed
+- **문제** 공통 변환기는 변경된 보조 파일만 있어도 결과로 받아들인다. MCP 검증은 보고서의 HTML 보조 산출물에도 기본 HTML 확장자와 서명을 요구한다.
+- **발생 조건** 한글의 내보내기가 HTML 본문 없이 리소스만 남기거나, 정상 내보내기가 HTML과 PNG/CSS 같은 리소스를 함께 생성한다.
+- **영향** 첫 경우에는 열 수 있는 HTML 없이 성공으로 집계된다. 둘째 경우에는 정상 보조 파일 때문에 MCP에서 전체 검증에 실패한다.
+- **근거** 모의 COM이 `in_files/asset.png`만 쓴 변환이 성공했다. 별도로 정상 `in.html`과 해당 이미지가 들어 있는 성공 보고서를 검증기에 넣었을 때 2개 중 1개만 통과했다.
+- **반증 확인** 산출물 스냅샷은 변경과 크기를 보고, 공통 실행기의 추가 검사는 보고된 파일들의 존재와 크기만 확인한다. 어느 쪽도 HTML 본문을 필수로 요구하지 않는다. MCP 읽기 검증은 HTML 본문과 리소스의 역할을 구분하지 않는다.
+- **호출/영향 범위** CodeGraph의 GUI 및 CLI 공통 변환 결과 집계와 MCP의 `hwpmate_validate_artifacts → validate_job_outputs`가 영향을 받는다.
+- **권장 수정 방향** 허용된 이름의 본문 `.html` 또는 `.htm`이 있어야 성공으로 판정한다. 리포트에 기본·보조 산출물의 역할을 기록하고, 읽기 검증은 그 역할에 맞는 경로·형식 기준을 적용한다.
+- **필요한 회귀 테스트** 리소스만 생성, 기존 본문을 갱신하지 않고 리소스만 변경, 새 HTML 및 CSS/PNG 동시 생성, 정상 결과에서 리소스 삭제를 각각 검사한다. 앞의 두 경우는 변환 실패, 세 번째는 전체 검증 통과, 마지막은 MCP 검증에서 누락 파일로 표시되어야 한다.
 
----
+### [ISSUE-005] 손상된 HWPX가 성공으로 보고됨
+
+- **위치** [validate_document_signature](hwpmate/services/hwp_converter/artifact_snapshot.py#L40), [HWPX 저장 완료 판정](hwpmate/services/hwp_converter/converter.py#L762), [MCP 서명 판정](hwpmate/mcp/validator.py#L21)
+- **우선순위** Medium
+- **신뢰도** Confirmed
+- **문제** HWPX는 ZIP 로컬 헤더의 첫 4바이트로 판정한다. 중앙 디렉터리와 필수 문서 구조가 있는지 확인하지 않는다.
+- **발생 조건** 내보내기가 성공을 반환했지만 파일이 중간에 잘렸거나, HWPX가 아닌 ZIP이 대상 경로에 기록된다.
+- **영향** GUI·CLI가 읽을 수 없는 HWPX를 성공으로 집계하고, MCP의 서명 재검사도 이 유형을 통과시킬 수 있다.
+- **근거** 모의 `SaveAs`가 `PK\x03\x04` 4바이트만 기록한 뒤 성공을 반환했을 때 실제 변환기가 성공을 보고했다.
+- **반증 확인** 파일 변경·크기 검사와 OLE 거절은 이미 적용되어 있다. 4바이트짜리 신규 파일도 해당 조건을 만족한다. HWP 5의 OLE 구조 검사는 HWPX 분기에 적용되지 않는다. README가 설명한 ZIP 시그니처 검사는 실제 구현과 일치한다.
+- **호출/영향 범위** CodeGraph의 `execute_task → HWPConverter._convert_file_impl` 이후 GUI/CLI 결과와, 별도로 같은 약식 판정을 사용하는 MCP 검증이 영향을 받는다.
+- **권장 수정 방향** ZIP을 열 수 있는지 확인하고, 지원하는 한글 버전의 실제 산출물로 필수 HWPX 구조를 정의한다. 공통 변환과 MCP 검증에 동일한 판정 기준을 적용한다.
+- **필요한 회귀 테스트** 잘린 로컬 헤더, 정상 ZIP이지만 문서 항목이 없는 파일, 필수 항목이 빠진 HWPX, 실제 한글 출력 HWPX를 비교한다. 마지막 입력만 성공해야 한다.
+
+### [ISSUE-006] 다른 볼륨에서 실행한 포터블 EXE의 자동 업데이트 실패
+
+- **위치** [resolve_update_staging_root](hwpmate/services/update_installer.py#L269), [apply_staged_update](hwpmate/services/update_installer.py#L455), [launch_update_helper](hwpmate/services/update_installer.py#L564)
+- **우선순위** Medium
+- **신뢰도** Likely
+- **문제** 다운로드 파일은 사용자 로컬 데이터 경로에 있고, 헬퍼는 그 파일을 실행 파일 경로로 직접 `os.replace`한다. 대상 볼륨에 먼저 복사하는 단계가 없다.
+- **발생 조건** 사용자 데이터가 `C:`에 있고 포터블 EXE가 `D:` 또는 외장 볼륨에서 실행된다.
+- **영향** 다운로드·검증이 완료되어도 적용은 롤백으로 끝날 수 있다. 롤백이 성공하면 이전 버전은 복원된다.
+- **근거** 기본 스테이징 경로와 대상 경로의 볼륨이 같다는 조건이 없다. 헬퍼 실행 시에도 원래 스테이지 경로를 넘긴다. Python의 `os.replace`는 다른 파일시스템 간에 실패할 수 있으며 Windows 이동 API는 볼륨 간 복사 옵션이 필요하다. 로컬 장비에서는 파일시스템 드라이브가 `C:`만 확인되어 실제 교차 볼륨 적용을 실행하지 않았다. [Python os.replace](https://docs.python.org/3/library/os.html#os.replace) · [Microsoft MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
+- **반증 확인** 백업이 설치본과 같은 폴더에 있고 교체 실패 시 롤백하는 점을 확인했다. 재시도는 같은 경로에서 같은 이동을 반복하므로 볼륨 차이를 해소하지 않는다.
+- **호출/영향 범위** CodeGraph의 GUI `_apply_and_restart → launch_update_helper`와 자식 `_run_apply_update → apply_staged_update`에 해당한다.
+- **권장 수정 방향** 기존 EXE를 옮기기 전에 새 파일을 대상 볼륨의 임시 경로에 복사하고 크기·해시를 다시 검증한다. 이후 같은 볼륨 안에서만 교체한다.
+- **필요한 회귀 테스트** 스테이징과 치환 대상을 서로 다른 NTFS 볼륨에 배치한다. 성공 시 새 버전이 실행되어야 한다. 대상 볼륨 복사 실패 시 이전 EXE가 원위치에 유지되어야 한다.
+
+### [ISSUE-007] 필수 pywin32 기능이 없어도 배포 스모크가 성공
+
+- **위치** [app._run_smoke](hwpmate/app.py#L229), [apply_staged_update](hwpmate/services/update_installer.py#L528), [릴리스 워크플로](.github/workflows/release.yml#L59)
+- **우선순위** Medium
+- **신뢰도** Confirmed
+- **문제** `PYWIN32_AVAILABLE=False`를 JSON에 표시하면서 스모크의 성공 상태와 종료 코드를 그대로 유지한다. 릴리스와 자동 업데이트의 통과 여부는 종료 코드로 결정된다.
+- **발생 조건** EXE 부팅은 되지만 COM에 필요한 pywin32 모듈을 가져올 수 없다. cryptography, 업데이트 모듈 및 번들 DLL 무결성 검사는 통과한다.
+- **영향** 일반 GUI 시작이나 변환이 실패하는 빌드가 스모크 게이트를 통과할 수 있다. 현재 배포 파일에 누락이 있는지는 미검증이다.
+- **근거** 실제 `_run_smoke`에서 pywin32 가용성만 False로 모의하자 `status=ok`, 종료 코드 0을 확인했다.
+- **반증 확인** 일반 GUI와 CLI에는 pywin32 차단 분기가 있다. 그러나 `main`은 그 분기보다 먼저 `--smoke`를 처리하며 업데이트 헬퍼와 CI는 JSON의 가용성 필드를 확인하지 않는다.
+- **호출/영향 범위** CodeGraph에서 확인한 `app.main → _run_smoke`와 `apply_staged_update → subprocess.run([…, "--smoke"])`의 프로세스 경계에 해당한다.
+- **권장 수정 방향** 필수 가져오기 실패를 스모크 오류로 만들고 비영 종료 코드를 반환한다. 한글 설치 및 실제 COM 내보내기 검사는 별도 체크리스트에서 유지한다.
+- **필요한 회귀 테스트** pywin32 가져오기 실패를 주입하면 스모크가 0이 아닌 코드로 종료되어야 한다. 임시 EXE 업데이트 시험에서 스모크가 실패하면 이전 빌드로 롤백되어야 한다.
 
 ## 5. Potential Functional Gaps
 
-| 항목 | 분류 | 내용 |
-|------|------|------|
-| 사전 점검 차단이 배치 전체를 막음 | Confirmed Gap | `PreflightDialog._blocking_errors`는 입력 1건이라도 없거나 경로가 260자 이상이면 「변환 시작」 버튼을 비활성화합니다. 1,000건 중 1건 때문에 전체를 시작할 수 없고, 해당 항목만 제외하고 진행하는 선택지가 없습니다. CLI는 사전 점검이 없어 같은 입력을 시도하므로 GUI와 CLI 동작이 다릅니다. |
-| 「실패만 재변환」이 현재 출력 설정을 반영하지 않음 | Confirmed Gap (UX) | `retry_failed_tasks`는 이전 작업의 `output_file`을 그대로 쓰면서, 계획의 `same_location`/`output_path`는 현재 UI 값으로 채웁니다. 그 사이 출력 폴더를 바꾸면 사전 점검의 "저장 위치 정책"과 실제 저장 위치(상세 목록)가 서로 다르게 표시됩니다. 원래 위치에 다시 저장하는 동작 자체는 합리적입니다. |
-| 업데이트 적용 시 닫기가 무시되어도 `app.quit()` 실행 | 추정 | `_apply_and_restart`는 헬퍼를 띄운 뒤 `window.close()`의 결과와 무관하게 `app.quit()`을 부릅니다. `_busy_reason`은 변환·계획만 확인하고 폴더 미리보기 스캔은 확인하지 않습니다. 스캔이 5초 안에 취소되지 않으면 `close_event`가 무시되고 설정 저장 없이 종료되며, 실행 중인 `QThread`가 파괴되면서 비정상 종료될 수 있습니다. 헬퍼는 부모 종료를 기다리므로 업데이트 자체는 진행됩니다. |
-| 재순환 시 `Quit()`이 멈춘 이전 한글 | 추정 | `cleanup()`은 `Quit()` 후 바로 `owned_pids`를 비웁니다. 이전 프로세스가 끝나지 않으면 추적 대상에서 빠져 고아로 남습니다. 재순환 직후 이전 소유 PID가 살아 있는지 확인하고 필요하면 종료하는 단계가 있으면 좋습니다. |
-| PrintToPDFEx 비동기 기록 | 추정 | `try_export_pdf_via_print_to_pdf_ex`는 `Execute` 직후 한 번만 산출물을 확인합니다. 프린터 드라이버가 비동기로 기록하는 환경이면 실패로 판정한 뒤 늦게 파일이 생길 수 있습니다. 실측 근거(`docs/quality/com_evidence`)는 한글 2022 환경뿐입니다. |
-
----
+- **Confirmed Gap — MCP 검증의 산출물 없음 상태.** 성공 항목만 순회하므로 건너뜀 또는 실패만 있는 완료 작업은 `checked=0, all_verified=true`로 응답한다. 이 응답을 임시 job으로 확인했다. API가 성공 항목만 검사한다는 문서와 합치되지만, 빈 결과를 별도 상태로 제공하면 클라이언트에서 검증 완료로 해석하는 일을 줄일 수 있다. [validator](hwpmate/mcp/validator.py#L65) · [도구 문서](docs/MCP_TOOLS.md#hwpmate_validate_artifacts-읽기)
+- **Confirmed Gap — GUI·CLI의 멈춘 COM 호출에 대한 시간 제한.** GUI는 취소 상태와 확인된 소유 PID에 대한 강제 종료 절차가 있다. CLI의 작업 콜백은 항상 False이며 `KeyboardInterrupt` 처리는 Python으로 제어가 돌아와야 작동한다. MCP는 CLI 부모에서 타임아웃을 강제한다. 예약 실행 CLI에도 상위 프로세스에서 관리하는 제한 시간이 필요한지 검토할 수 있다. [CLI 실행](hwpmate/app.py#L487) · [MCP 타임아웃](hwpmate/mcp/runner.py#L165)
+- **Likely Gap — 폴더 스캔 오류 요약.** 재귀 스캔에 사용하는 `os.walk`에는 `onerror`가 없고, 비재귀 스캔 오류는 디버그 로그에 남기는 경로가 있다. 읽지 못한 하위 폴더가 있는 배치에서 사용자에게 접근 실패를 건수로 보여주는 기능이 없다. GUI는 이미 모은 입력의 사전 점검을 수행하며, 이 문제는 작업 목록에 들어오지 못한 항목에 해당한다. 실제 ACL 실패는 별도 검증이 필요하다. [iter_supported_files](hwpmate/path_utils.py#L168)
+- **추정 — HWP 임시 출력 경로의 길이.** 사전 점검은 최종 출력 경로를 기준으로 하고 HWP 변환은 `.hwpmate-…` 임시 하위 폴더를 추가한다. 확장 경로 후보가 있어도 COM 버전별 동작이 다를 수 있으므로 Windows 길이 경계의 실제 HWP 출력 확인이 필요하다. [사전 점검](hwpmate/ui/dialogs/preflight.py#L228) · [HWP 임시 저장](hwpmate/services/hwp_converter/converter.py#L611)
 
 ## 6. Documentation Mismatches
 
-| 문서 | 내용 | 실제 구현 | 신뢰도 |
-|------|------|----------|--------|
-| `README.md` 배지 | `Tests-326 Passed` | 현재 359 passed, 1 skipped | Confirmed |
-| `README.md` 개발자 가이드 | "310개 이상의 단위/통합 테스트" | 맞는 말이지만 수치가 오래되었습니다(359). | Confirmed (경미) |
-| `README.md` FAQ Q7·사전 점검 문구 | "변환 전 다른 한글 창을 닫으라" | 변환 **도중** 새로 연 한글도 앱 소유로 오인될 수 있다는 점은 안내하지 않습니다(ISSUE-001). | Likely |
-| `README.md` CLI 표 `--report` | "확장자로 형식 결정" | `.json`이 아니면 확장자를 `.csv`로 **바꿔서** 저장합니다(`report.txt` → `report.csv`). 문서에 명시하면 좋습니다. | Confirmed (경미) |
-
-그 밖의 README 설명(200건 재순환, 백업 1~100개, 재시도 0~3, 단일 인스턴스 시 CLI 종료 코드 1, 원본 문서 보호, 업데이트 보류·롤백, MAX_PATH 사전 점검, Python 3.11+ MCP 요구)은 현재 구현과 일치합니다.
-
----
+- README 테스트 배지는 390개 통과로 표시한다. 현재 커밋의 로컬 기본 실행에서는 411개가 통과했다. 본문의 ‘380개 이상’은 여전히 맞는다. [README 배지](README.md#L9)
+- README는 `--smoke`를 필수 의존성 무결성 점검으로 소개하지만 pywin32가 불가용해도 성공할 수 있다. 현재 스모크가 COM 연결이나 실제 변환까지 수행하는 것처럼 읽힐 수 있는 예시 설명도 범위를 명확히 해야 한다. [README CLI](README.md#L151) · [스모크 구현](hwpmate/app.py#L229)
+- README의 MCP ‘단일 worker’는 서버 인스턴스 안에서 성립한다. 동일 사용자 기본 작업 디렉터리를 공유하는 복수 stdio 서버의 동시 실행 조건과 복구 제약이 설명에 빠져 있다. [README MCP](README.md#L183) · [MCP 보안 문서](docs/MCP_SECURITY.md#L33)
+- README는 CLI가 GUI나 다른 CLI 실행 중 오류 코드 1로 종료한다고 설명한다. 실제 변환 작업이 없는 건너뜀 전용 경로는 잠금을 확인하기 전에 리포트를 저장하고 0으로 종료한다. 이 경로는 COM을 사용하지 않으므로 동작 자체는 합리적이다. [README CLI](README.md#L160) · [CLI 조기 반환](hwpmate/app.py#L446)
 
 ## 7. Recommended Fix Plan
 
 ### Phase 1 — Immediate
 
-1. **ISSUE-001:** 소유 PID 판정에 부모 프로세스/명령줄 확인을 추가합니다. 확인이 애매하면 소유 집합을 비우는 보수적 정책으로 바꿉니다. MCP의 자동 종료 경로가 가장 위험하므로 `cleanup_owned_hwp_processes`에도 같은 확인을 적용합니다.
-2. **ISSUE-002:** 실패 후 COM 연결 끊김을 감지하면 즉시 `recycle_converter`로 다시 연결하고 현재 파일을 한 번 더 시도합니다.
+1. ISSUE-001의 PDF 두 엔진을 임시 출력과 검증 후 교체 방식으로 바꾼다. 성공, 실패, 취소, 덮어쓰기 충돌에 대해 최종 경로의 바이트를 검사한다.
+2. ISSUE-002의 MCP 작업 디렉터리 소유권을 프로세스 간에 조율하고, 멱등 확인과 복구를 그 경계 안에서 처리한다.
+3. ISSUE-003의 승인 입력 메타데이터를 job에 포함하고 파일별 실행 직전에 확인한다.
 
 ### Phase 2 — Stability
 
-3. **ISSUE-003:** 보조 산출물 판정을 실측 규칙 화이트리스트로 좁히고, 충돌 판정에서 폴더를 빼고, 스냅샷에서 `.hwp/.hwpx`를 뺍니다.
-4. **ISSUE-004:** CLI 리포트 저장 오류 처리를 하나로 묶고 종료 코드 정책을 문서화합니다.
-5. 업데이트 적용 전 `_busy_reason`에 스캔 실행 여부를 넣고, `close()`가 무시되면 `quit()`을 부르지 않습니다.
-6. 재순환 후 이전 소유 PID 생존 여부를 확인합니다.
+1. ISSUE-004와 ISSUE-005에서 입출력 형식별 성공 기준을 명확히 한다. HTML 본문과 보조 파일을 구분하고 HWPX는 ZIP과 문서 구조를 검증한다.
+2. ISSUE-006과 ISSUE-007에서 대상 볼륨 스테이징과 필수 의존성 스모크를 적용한다. 교체 전 실패 및 롤백을 실제 Windows 검증에 포함한다.
+3. CLI 장기 정지와 폴더 스캔 실패가 사용자에게 어떻게 보고될지 정한다. 기존 GUI 재연결, 백업, 취소, MCP 타임아웃 동작과 함께 검사한다.
 
 ### Phase 3 — Structural
 
-7. 사전 점검 차단 항목을 "제외하고 계속"할 수 있게 하고, GUI와 CLI의 차단 정책을 맞춥니다.
-8. 산출물 규칙(형식별 파일·폴더 패턴)을 `artifact_policy`의 데이터 테이블로 분리하고 한글 버전별 실측 fixture로 고정합니다.
-9. `ConverterEngine` Protocol에 "연결 상태 확인"(`is_alive()` 등)을 추가해 실행기가 엔진 상태로 복구를 판단할 수 있게 합니다.
-
----
+1. 변환·리포트·MCP 검증이 산출물 역할과 검증 결과를 공유하도록 한다. 기존 JSON 리포트와 작업 기록을 읽는 경로는 호환성을 유지한다.
+2. Windows 실제 한글과 폐기 가능한 배포 VM에서 사용할 고정 샘플과 기대 결과를 둔다. 지원 한글 빌드와 배포 아키텍처 조합을 체크리스트에 명시한다.
+3. 검증된 계약을 기준으로 README와 MCP 운영 문서를 갱신한다.
 
 ## 8. Test Recommendations
 
-### Unit
-
-- **소유 PID 판정 (ISSUE-001):** 스냅샷 `{100}` → `{100, 200, 300}`, 부모 PID fake(200: DcomLaunch, 300: explorer) → `owned_pids == {200}`. 둘 다 DcomLaunch → 정책값(빈 집합 + 경고).
-- **연결 끊김 감지 (ISSUE-002):** `is_disconnect_error(com_error(hresult=-2147023174))` → True, `-2147417848`(RPC_E_DISCONNECTED) → True, 일반 SaveAs 실패 → False.
-- **산출물 판정 (ISSUE-003):** §4의 4가지 입력 조합과 기대 이름. `iter_candidate_artifact_paths` 결과에 `.hwp`가 없어야 함.
-- **설정 로드:** `retry_count: "2"`(문자열) → 2로 복구, `backup_max_files_per_stem: 0` → 기본값 20, JSON 손상 → `.bak`으로 옮기고 기본값 반환(기존 테스트 유지 확인).
-
-### Integration
-
-- **재연결 (ISSUE-002):** fake 엔진 5건, 3번째에서 끊김 → 재초기화 1회 → 최종 성공 5(또는 정책상 4)건. 재초기화 실패 → 나머지 `실패` + 중단 경고.
-- **CLI 리포트 (ISSUE-004):** 건너뜀만 있는 경로 + 막힌 리포트 경로 → traceback 없음, 정한 종료 코드.
-- **실패만 재변환:** 첫 실행 출력 `out1/`, 출력 폴더를 `out2/`로 바꾼 뒤 재변환 → 사전 점검의 정책 라벨과 상세 경로가 일치(또는 의도한 위치로 다시 계산).
-
-### End-to-End (관리자 권한·한글 설치 환경, `com_real` 마커)
-
-- 50건 배치 시작 직후 3초 안에 탐색기에서 다른 `.hwp`를 엽니다 → 사용자 창이 숨겨지지 않고, 강제 종료 대상 PID에 포함되지 않아야 합니다.
-- 변환 도중 작업 관리자로 앱 소유 `Hwp.exe`를 종료합니다 → 다음 파일부터 자동으로 다시 연결해 성공해야 하며, 리포트에 재연결 경고가 1회 기록되어야 합니다.
-- PNG 변환: `report.hwp` + `report_2024/` → 결과가 `report001.png…`여야 합니다.
-
-### Concurrency
-
-- MCP timeout 정리: 소유 PID 파일에 사용자 프로세스 PID(부모가 explorer인 fake)를 넣고 `cleanup_owned_hwp_processes` 호출 → 종료하지 않아야 합니다.
-- 자동 응답 스레드 실행 중 `kill_owned_processes` 호출을 100회 반복 → 예외가 밖으로 나오지 않고 스레드가 2초 안에 멈춰야 합니다.
-
-### Regression
-
-- `tests/test_forbidden_patterns.py`에 "소유 PID는 차집합만으로 확정하지 않는다"를 검사하는 정적 규칙을 추가하는 것을 검토합니다(예: `owned_pids = after_pids - before_pids` 단독 대입 금지).
-- 기존 P0 테스트(`test_p0_backup_isolation`, `test_p0_runtime_output_guard`, `test_p0_crosspath_parity`)를 산출물 규칙 변경 후에도 그대로 유지합니다.
-
-### Platform-specific (Windows)
-
-- 경로 255~259자 입력: 사전 점검 경고만 표시하고 변환은 확장 경로(`\\?\`)로 성공해야 합니다. 260자 이상은 차단(또는 Phase 3 이후 "제외하고 계속").
-- UNC 경로(`\\server\share\a.hwp`): `com_path_candidates`가 `\\?\UNC\…` 후보를 만들고 백업 폴더 생성이 가능한지 확인합니다.
-- cp949 콘솔에서 CLI 실행: 이모지 출력이 `?`로 바뀌고 종료 코드가 정상이어야 합니다(기존 수정의 회귀 확인).
-
----
+| 종류 | 입력과 조건 | 기대 결과 |
+| --- | --- | --- |
+| Unit | 유효한 기존 PDF에 대해 SaveAs가 잘린 출력을 만들고, PrintToPDFEx도 실패하도록 모의한다. 보존 여부를 두 엔진 우선순위로 반복한다. | 기존 PDF 바이트가 유지되고 변환은 실패한다. 유효 출력이 나왔을 때만 바뀐다. |
+| Unit | 실제 HWPX, 헤더만 있는 파일, 비문서 ZIP, 손상된 문서 항목을 넣는다. HTML은 본문 단독, 리소스 단독, 본문 및 CSS/PNG를 넣는다. | 형식별 필수 구조를 갖춘 결과만 성공하고 HTML 보조 파일은 자기 역할에 맞게 검증된다. |
+| Integration | GUI와 CLI에 같은 이름의 HWP/HWPX, 읽을 수 없는 입력, 이미 목표 형식인 입력, 출력 잠금을 준다. 별도로 설정 JSON을 손상시키고 리포트 폴더 쓰기를 차단한다. | 기존 원본이 유지되고 입력별 성공·실패·건너뜀 사유가 남는다. 설정은 기본값으로 복구되고 CLI 리포트 실패는 경고로 남는다. |
+| End-to-End | 실제 Windows 한글에서 HWP/HWPX를 PDF, DOCX, HWP, HWPX, 다중 페이지 PNG로 변환한다. 한국어 경로, 암호 보호 문서, 모아찍기 문서 및 호환 확인 창을 포함한다. | 유효 포맷을 재개방할 수 있고 PDF·이미지 페이지 수가 맞는다. 비밀번호 문서는 이유가 기록되고, 자동 응답은 대상 PID에만 적용된다. |
+| End-to-End | 실제 stdio에서 미리보기·호스트 승인·제출·결과 조회·검증을 한 번 수행하고, 이어서 미승인·만료 계획 입력을 시도한다. | 승인된 결과만 출력되고, 나머지는 계약된 오류와 함께 CLI 실행 없이 끝난다. |
+| Concurrency | 동일 job 디렉터리의 MCP 서버 두 개가 같은 키로 제출하도록 실행한다. 별도 작업에서 첫 CLI가 대기하는 동안 두 번째 입력을 변경한다. | 같은 키에는 하나의 job이 존재하고 다른 서버가 활성 작업을 복구 처리하지 않는다. 수정된 두 번째 입력은 실행 전에 stale로 표시된다. |
+| Regression | 기존 HWP/HWPX 출력 경로와 열린 별도 한글 편집기를 둔 상태에서 COM 연결 끊김, 배치 중 취소, 부모 프로세스 종료를 주입한다. | 원본과 기존 한글 문서는 유지된다. 복구 가능하면 현재 파일을 한 번 재시도하고, 불가하면 남은 작업 상태가 확정된다. 일반 편집기에는 창 제어·종료를 하지 않는다. |
+| Platform-specific | Windows 10/11, 지원 x64/ARM64 배포, 실제 한글 버전별로 260자 전후 경로와 HWP 임시 출력 경로를 시험한다. 별도 볼륨 EXE, 모의 필수 모듈 누락, 스모크 실패를 배포 VM에서 검증한다. | 지원 경로는 정상 처리되고 차단 경로는 명시적으로 안내한다. 다른 볼륨에서도 교체가 되며, 스모크 실패 시 이전 빌드가 재실행된다. |
+| Platform-specific | Linux/macOS에서 MCP 조회 도구를 열고 변환 제출을 시도한다. | 지원 여부가 일관되게 표시되고, 변환 시 `PLATFORM_UNSUPPORTED`를 반환한다. |
 
 ## 9. Final Assessment
 
-| 항목 | 평가 | 근거 |
-|------|------|------|
-| Functional Correctness | **Good** | 계획 → 런타임 재할당 → 산출물 검증 → PDF 매직 검사가 GUI·CLI 공통으로 일관됩니다. 남은 오류는 보조 산출물 판정의 오탐(Low)입니다. |
-| Runtime Stability | **Acceptable** | 취소·강제 종료·종료 흐름이 재진입까지 고려되어 있습니다. 다만 한글 크래시 후 다시 연결하지 않습니다(ISSUE-002). |
-| Data Integrity | **Good** | 원본 덮어쓰기 금지, `Clear(1)`, "이전에 있던 파일은 지우지 않음", 원자적 쓰기가 지켜집니다. 사용자 한글 프로세스 오인(ISSUE-001)만 예외입니다. |
-| Error Resilience | **Acceptable** | 대부분의 외부 실패(설정 손상, DLL 잠금, 업데이트 교체·스모크 실패, TOML 오류)를 복구합니다. COM 연결 끊김과 CLI 일부 경로가 빠져 있습니다. |
-| Cross-platform Robustness | **Acceptable** | Windows 전용 제품으로서 긴 경로·UNC·cp949·권한 상승을 다룹니다. Windows 외 OS는 설계상 대상이 아니며, MCP도 job을 실행할 때 `PLATFORM_UNSUPPORTED`로 거부합니다(`mcp/jobs.py:52`, `:382`). |
-| Test Confidence | **Good** | 359개 테스트, pyright 0, P0 회귀 고정, 금지 패턴 정적 검사가 있습니다. 실제 COM·크래시·동시 실행 시나리오는 opt-in(`com_real`)으로만 존재합니다. |
+| 평가 항목 | 판정 | 근거 |
+| --- | --- | --- |
+| Functional Correctness | Needs Work | 공통 경로와 정상 변환은 폭넓게 테스트되어 있으나 HTML/HWPX 성공 판정과 MCP의 승인 일치성에 결함이 있다. |
+| Runtime Stability | Needs Work | COM 재연결·정리·재시도 방어는 있으나 복수 MCP 인스턴스가 같은 디스크 상태를 조율하지 못한다. |
+| Data Integrity | High Risk | PDF 덮어쓰기 실패 시 이전 산출물을 잃을 수 있다. 기본 충돌 회피와 원본 HWP/HWPX 보호가 영향 범위를 줄인다. |
+| Error Resilience | Needs Work | 실패 집계, 원자적 쓰기, 업데이트 롤백을 제공한다. 산출물 검증과 릴리스 스모크가 일부 실제 실패를 성공으로 남길 수 있다. |
+| Cross-platform Robustness | Acceptable | Windows 전용 범위를 명시하고 MCP는 변환 시 플랫폼을 확인한다. Windows 볼륨·권한·한글 버전 차이와 비Windows 진단은 추가 검증이 필요하다. |
+| Test Confidence | Acceptable | 411개 기본 테스트 통과와 pyright 오류 0건을 확인했다. 실제 COM 및 폐기형 배포 VM 검증은 이번 실행에 포함되지 않았다. |
 
-### 실제로 먼저 수정할 문제 3개
+**실제로 먼저 수정할 문제 3개**
 
-1. **[ISSUE-001]** 소유 한글 PID 판정 강화. 사용자 문서 창 숨김과 확인 없는 MCP 자동 종료를 막습니다.
-2. **[ISSUE-002]** COM 연결 끊김 감지 후 즉시 다시 연결. 한글 크래시 한 번이 최대 199건 실패로 번지는 것을 막습니다.
-3. **[ISSUE-003]** 이미지/HTML 보조 산출물 판정 축소. 불필요한 `(1)` 이름 변경과 스냅샷 오염을 없앱니다.
+1. PDF를 임시 파일에서 검증한 뒤 최종 경로에 반영해 실패 시 이전 산출물을 보존한다.
+2. MCP 작업 디렉터리의 소유권과 멱등 처리를 조율해 복수 서버의 중복 접수 및 활성 작업 복구를 막는다.
+3. MCP가 승인 후 변경된 입력을 CLI 실행 전에 감지하고 재승인을 요청하도록 한다.
 
----
+### 개선 적용 현황 (2026-12-01)
 
-## 10. 수정 결과 (2026-11-07)
+| 감사 항목 | 적용 내용 |
+| --- | --- |
+| ISSUE-001 | 두 PDF 엔진이 서로 다른 임시 파일에 저장한다. 검증과 취소·충돌 확인을 거친 파일만 최종 경로로 옮긴다. |
+| ISSUE-002·003 | stdio 서버는 작업 폴더 잠금을 획득한 뒤 이력을 로드한다. 제출 시 입력의 크기와 수정 시각을 저장하고 파일별 CLI 실행 직전에 다시 확인한다. |
+| ISSUE-004·005 | HTML 성공에 새로 생성되거나 갱신된 본문이 필요하다. JSON은 본문과 보조 파일 역할을 기록한다. 공통 HWPX 검증은 ZIP과 본문 구조를 확인하며, MCP는 검증 대상 없음 상태를 별도로 반환한다. |
+| ISSUE-006·007 | 볼륨이 다르면 기존 EXE를 옮기기 전에 대상 볼륨에 임시 복사하고 서명된 매니페스트의 크기·해시를 재확인한다. pywin32 로드 실패는 스모크와 배포 검증을 실패시킨다. |
+| 기능 공백과 검증 문서 | CLI에 선택적 `--timeout`을 추가했다. GUI·CLI는 읽지 못한 스캔 경로의 건수와 예시를 표시한다. HWP 임시 경로를 줄이고 길이 경고를 남긴다. 합성 문서 생성 명령과 지원 환경별 점검 항목을 [체크리스트](HWP_COM_SMOKE_TEST_CHECKLIST.md)에 추가했다. |
 
-§4~§6의 모든 항목을 수정했습니다. 실제 한글 2022 환경에서 검증하는 과정에서 감사 때 놓친 버그 1건(아래 NEW-001)을 추가로 찾아 함께 고쳤습니다.
-
-### 이슈별 조치
-
-| # | 조치 | 주요 위치 | 검증 |
-|---|------|----------|------|
-| ISSUE-001 | 차집합 후보마다 부모 프로세스를 확인합니다. COM LocalServer는 DcomLaunch 서비스(`svchost.exe`)가 띄우므로, 부모가 svchost이거나 이미 채택된 한글인 PID만 소유로 확정합니다. 부모를 확인할 수 없는 후보는 후보가 하나뿐일 때만 채택합니다(기존 동작 유지). 시작 실패 시 고아 정리와 MCP timeout 정리(`_live_hwp_pids`)는 부모 불명도 제외해 더 보수적으로 동작합니다. | `process_snapshot.select_com_launched_pids`, `converter.initialize`, `mcp/runner._live_hwp_pids` | 단위 테스트 8개, 정적 규칙(`owned_pids = a - b` 금지). 실측: 이 PC의 LocalServer32는 `hwp.exe -Automation`이고, Dispatch로 뜬 `hwp.exe`의 부모는 `svchost.exe`로 채택됨 |
-| ISSUE-002 | `convert_file` 예외에서 연결 끊김 HRESULT(`RPC_S_SERVER_UNAVAILABLE`, `RPC_E_DISCONNECTED` 등 5종)를 감지하고, `is_alive()`(끊김 플래그 + 소유 PID 생존)를 추가했습니다. `execute_task`는 실패 후 엔진이 죽었으면 작업당 한 번 즉시 재연결해 같은 파일을 다시 시도합니다(재시도 횟수는 쓰지 않음). 재연결에 실패하면 `EngineUnavailableError`로 남은 작업을 실패 처리하고 중단합니다. GUI는 새 소유 PID를 다시 알리고, CLI는 `--owned-pids-file`을 다시 씁니다. | `converter.is_com_disconnect_error`/`is_alive`, `task_runner.execute_task`, `worker.run`, `app._run_cli_conversion` | 단위·통합 테스트 9개. **실측:** 4건 배치 중 소유 `Hwp.exe`를 `taskkill`로 종료 → `-2147023174` 감지 → 재연결 → 4건 모두 성공, 끝난 뒤 남은 `Hwp.exe` 없음 |
-| ISSUE-003 | 이미지 형식은 폴더를 산출물로 보지 않습니다. HTML은 같은 stem의 파일(`doc.htm` 등)과 `{stem}_files`·`{stem}.files` 폴더만 봅니다. 폴더 안 스냅샷에서는 `.hwp/.hwpx`를 뺍니다. | `artifact_policy.is_artifact_candidate`, `iter_candidate_artifact_paths` | 감사 재현 2건을 회귀 테스트로 고정. 실측: 텍스트 문서에서 HTML은 `doc.html`만, PNG는 `doc001.png`·`doc002.png`만 생성되고 폴더는 생기지 않음 |
-| ISSUE-004 | 두 경로의 리포트 저장을 `_save_cli_report` 하나로 묶었습니다. 실패하면 `[경고] 결과 저장 실패`만 출력하고 종료 코드는 변환 결과로 정합니다. README에 이 정책을 적었습니다. | `app._save_cli_report` | 감사 재현 조건(파일로 막힌 경로)으로 반환값 0, traceback 없음 |
-| **NEW-001** | **CLI의 200건 재순환과 재연결이 항상 실패하던 버그.** CLI는 `initialize(manage_com_apartment=True)`로 컨버터가 COM apartment를 소유하는데, `recycle_converter`가 `cleanup()`(CoUninitialize) 뒤 `initialize(manage_com_apartment=False)`를 불러 "CoInitialize가 호출되지 않았습니다"로 실패했습니다. 이제 원래 소유 여부를 유지해 다시 엽니다. GUI는 워커 스레드가 apartment를 소유하므로 영향이 없었습니다. | `task_runner.recycle_converter` | 회귀 테스트 1개. 실측: 수정 전 재연결 3회 모두 실패 → 수정 후 재연결·주기적 재순환 모두 성공 |
-
-### 기능 공백(§5) 조치
-
-| 항목 | 조치 |
-|------|------|
-| 사전 점검 차단이 배치 전체를 막음 | 차단 사유를 작업별로 기록하고, 일부만 차단되면 **「문제 N개 제외하고 시작」** 버튼을 보여 줍니다. 제외한 항목은 결과에 「건너뜀」과 사유로 남습니다. 출력 폴더 쓰기 불가는 그 폴더의 모든 작업에 적용합니다. |
-| 「실패만 재변환」 라벨 불일치 | `PlannedConversion.output_policy_note`를 추가했습니다. 재변환 계획은 "이전 변환과 같은 출력 경로 (현재 출력 폴더 설정은 적용하지 않음)"으로 표시합니다. |
-| 업데이트 적용 시 닫기가 무시되어도 `app.quit()` 실행 | `_busy_reason`이 폴더 스캔 실행도 확인합니다. `window.close()`가 `False`를 돌려주면 `quit()`하지 않고 다시 시도하라고 안내합니다. |
-| 재순환 시 `Quit()`이 멈춘 이전 한글 | `cleanup()`이 Quit 뒤 이전 소유 PID가 최대 3초 안에 끝나는지 확인하고, 남아 있으면 PID 지정으로 종료합니다. |
-| PrintToPDFEx 비동기 기록 | `Execute`/`RunToPDF`가 성공을 반환했는데 파일이 아직 없으면 최대 3초 기다리고, 파일 크기가 안정됐는지 확인한 뒤 판정합니다. 실패를 반환하면 기다리지 않습니다. |
-
-### 문서(§6) 조치
-
-README의 테스트 배지(326 → 390)와 개발자 가이드 수치, `--report` 확장자 규칙(`.json` 외에는 `.csv`로 바꿈), 리포트 저장 실패 시 종료 코드 정책, 변환 중 사용자가 연 한글은 추적 대상이 아니라는 안내(Q7), 즉시 재연결, 사전 점검 「제외하고 시작」, 「실패만 재변환」 저장 위치를 반영했습니다.
-
-### 검증
-
-- `pytest`: **390 passed, 1 skipped**(기본 설정. `com_real` 등 opt-in 제외). 수정 전 359개 + 신규 31개.
-- `pyright`: 0 errors.
-- 실제 한글 2022 COM(관리자 권한 아님, 스크래치 폴더의 합성 문서): PID 부모 판정, HTML/PNG 산출물 규칙, 크래시 후 재연결, CLI 경로 재순환을 확인했습니다.
-- **확인하지 못한 것:** GUI 화면에서 「제외하고 시작」 버튼 조작(오프스크린 Qt 테스트로만 확인), 실제 업데이트 교체, 한글 2018/2020 등 다른 버전의 부모 프로세스·산출물 규칙, 그림이 들어간 문서의 HTML `PIC*` 산출물.
-
-## 11. 변환 최적화 검증 (2026-12-01)
-
-Windows의 한글 2022 `12.0.0.4645`에서 `HWPFrame.HwpObject` 연결과 PDF·PNG·HTML·DOCX·RTF 변환을 확인했습니다. 설치본의 `Report4.hwp`에서 `savesametime:true`로 만든 DOCX와 RTF는 기존 방식의 결과와 각각 SHA-256이 일치했고, 자동 계속 응답 횟수는 각각 0회였습니다. DOCX의 기존 방식은 응답을 1회 사용했습니다.
-
-공개 암호 HWP와 HWPX에서 `Open`이 `False`를 반환했고 두 경우 모두 같은 COM 세션의 다음 PDF 변환이 성공했습니다. 확장 메시지박스 모드는 확인창 종류별 부작용 검증을 위해 스모크에서만 선택할 수 있습니다. 전자서명 문서와 다른 한글 버전은 추가 실측이 필요합니다. [암호 문서 샘플](https://github.com/edwardkim/rhwp/blob/main/mydocs/manual/agent_knowledge_map.md)
-
-`HWPX → HWP`는 일반 `SaveAs` 및 실제 COM `GetTextFile` 경로 모두 HWP 5 구조 검사와 한글 재개방을 통과했습니다. 폴백 실측에서 `SaveAs` 실패는 테스트 도구가 모사했습니다. CLI에서 기존 HWP와 이름이 충돌하자 번호가 붙은 새 파일을 저장했고 기존 파일의 SHA-256은 유지됐습니다. 임시 출력 폴더가 강제 생성된 HWPX를 격리하므로 출력 후보 검색의 한글 원본 제외 정책을 유지할 수 있습니다. OLE2 구조 검사는 `olefile`로 수행합니다. [olefile API](https://olefile.readthedocs.io/en/latest/olefile.html)
-
-### P2 실측과 채택 기준
-
-- 고급 `Open` 옵션을 사용한 `Report4.hwp`의 PDF 렌더링과 BMP 픽셀은 기준과 일치했습니다. 변경 추적과 HFT 글꼴을 포함한 샘플 비교 후 사용자 설정에 편입할지 결정합니다.
-- COM 연결이 끝난 뒤 `Report4.hwpx`를 PDF로 변환하며 약 10ms 간격으로 소유 PID의 편집 창을 관찰했습니다. Win32 숨김만 사용한 경우(0/61회), 현재 방식(0/60회), `Open` 전 COM 숨김을 추가한 경우(0/60회) 모두 가시 상태가 관측되지 않았습니다. 연결 초기의 창과 보안 모듈 등록 실패 환경은 이 실측 범위 밖입니다.
-- `tools/hwp_com_export_probe.py`에서 `CreatePageImage`와 `SaveAs`의 120 DPI BMP는 `992×1403` 픽셀로 동일했습니다. `FileSaveAsPdf`는 COM에서 생성 가능한 액션으로 확인했습니다. 일반 PDF와 `PrintToPDFEx`는 1쪽의 크기와 렌더링이 일치했습니다. 복수 쪽, 모아찍기, 표·수식 문서의 품질과 처리 시간 비교가 적용 조건입니다. [한컴 오토메이션 이미지 저장 안내](https://forum.developer.hancom.com/t/createpageimage/1861)
-
-### P3 편집기 저장 유지 모드
-
-HwpLegacySave의 x86 프로파일러를 가져와 검증된 빌드 경로만 남기고 PyInstaller 배포에 포함했습니다. Python의 시작 코드가 Hwp.exe와 DLL의 SHA-256을 확인하고, 프로파일러가 대상 모듈의 MVID와 메서드 서명·토큰을 확인합니다. REA로 조사한 설치본에서 `Hwp.HwpFrame.ConvertToHwpxPath`와 두 저장 메서드를 확인했습니다 (`ev_02770a38322b88b0b49cfa62763c3153067e10347f27f0494423fd8e6514b821`).
-
-사용자가 메뉴나 CLI로 시작한 편집 프로세스는 변환기의 PID 소유권과 창 제어 대상에서 제외됩니다. 같은 Windows 세션에 이미 한글이 있으면 시작을 중단합니다. 지원 대상은 한글 2022 교육기관용 `12.0.0.4645` x86의 검증된 바이너리입니다. [HWP 저장 호환 계획](HWPMATE_CONVERSION_OPTIMIZATION_PLAN_2026-12-01.md)
-
-GUI는 시작 확인이 끝날 때까지 중복 실행을 막습니다. CLR이 요청을 접수하면 적용 대기를, 재컴파일이 확인되면 적용 확인을 표시합니다. 적용 실패 안내에서 해당 편집기 로그를 열 수 있고, 변환 목록에서 문서 하나를 선택해 우클릭으로 열 수 있습니다.
-
-설치된 지원 빌드에서 x86 DLL 로드, 대상 토큰 `0x06000244` 확인과 CLR의 `request-accepted` 응답을 확인했습니다. 한국어 파일명을 전달한 원본의 SHA-256은 유지됐고, 두 번째 편집기 실행은 차단됐습니다. 편집기가 열린 상태에서 일반 PDF 변환은 별도 COM PID로 성공했고 COM 종료 후에도 편집기는 실행 중이었습니다. 저장 메뉴를 통한 HWP 5 파일 생성과 `compiled` 상태 확인은 편집기 실측 항목으로 남아 있습니다. [COM 스모크 체크리스트](HWP_COM_SMOKE_TEST_CHECKLIST.md#편집기-hwp-저장-유지-모드)
+- Windows ARM64 소스 환경과 한글 2022 `12.0.0.4645`에서 합성 문서를 만들어 검증했다. PDF 양쪽 엔진, HWP를 포함한 전체 출력 형식, 한글 경로에서의 CLI `--timeout` 정상 완료, HWP의 250·259·260자 경로 출력을 확인했다. 긴 HWP 경로에서는 COM SaveAs 실패 뒤 기존 GetTextFile 복구로 성공했다. COM 초기화는 현재 사용자 보안 모듈 레지스트리 등록과 앱 진단 로그 기록을 수행했다.
+- 전체 pytest는 **426개 통과, 1개 건너뜀**이었다. 건너뛴 1개는 심볼릭 링크 생성 권한이 필요했다. 마지막 변환기·GUI 변경 후 관련 테스트 81개를 다시 통과했고, `pyright .`과 변경 파일 Ruff 검사도 통과했다.
+- 실제 볼륨 간 EXE 교체와 롤백은 폐기 가능한 Windows VM과 두 볼륨이 필요하다. 이번에는 대상 볼륨 복사 흐름과 복사본 불일치 시 기존 EXE 보존을 모의했다. 관리자 GUI와 Linux/macOS 런타임은 이 환경에서 미검증이다.

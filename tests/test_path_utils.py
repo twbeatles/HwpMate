@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from hwpmate.path_utils import (
     canonicalize_path,
     check_write_permission,
@@ -43,6 +45,29 @@ def test_iter_supported_files_handles_file_and_folder(tmp_path: Path) -> None:
     assert root_file in direct
     assert nested_file not in direct
     assert nested_file in recursive
+
+
+def test_scan_reports_unreadable_subfolder_and_keeps_available_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hwpmate import path_utils
+    from hwpmate.services.task_planner import TaskPlanner
+
+    available = tmp_path / "ok.hwp"
+    available.write_bytes(b"sample")
+    denied = tmp_path / "unreadable"
+
+    def walk(root, *, onerror):
+        yield str(root), ["unreadable"], [available.name]
+        onerror(PermissionError(13, "access denied", str(denied)))
+
+    monkeypatch.setattr(path_utils.os, "walk", walk)
+    plan = TaskPlanner().build_tasks(
+        is_folder_mode=True, format_type="PDF", folder_path=str(tmp_path),
+        include_sub=True, same_location=True, output_path="", file_paths=[],
+    )
+    assert [task.input_file for task in plan.tasks] == [available]
+    assert any("1개" in warning and str(denied) in warning for warning in plan.warnings)
 
 
 def test_iter_supported_files_honors_cancel_checker(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ import sys
 
 from . import MCP_SCHEMA_VERSION
 from .config import McpConfig, McpConfigError, load_config
+from .errors import McpError
 from .logging_utils import setup_stderr_logging
 from .server import run_stdio
 
@@ -43,7 +44,16 @@ def main(argv: list[str] | None = None) -> int:
         logger.warning(warning)
     try:
         run_stdio(cfg)
+    except McpError as exc:
+        sys.stderr.write(f"[HwpMate MCP] {exc.code}: {exc.message}\n")
+        return 2
+    except OSError as exc:
+        sys.stderr.write(f"[HwpMate MCP] 작업 디렉터리를 사용할 수 없습니다: {exc}\n")
+        return 2
     except SystemExit as exc:
+        if isinstance(exc.code, str):
+            sys.stderr.write(f"[HwpMate MCP] {exc.code}\n")
+            return 2
         return int(exc.code or 0)
     return 0
 

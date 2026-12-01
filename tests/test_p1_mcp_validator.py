@@ -116,7 +116,8 @@ def test_validate_skips_failed_items(tmp_path: Path) -> None:
     )
     result = validate_job_outputs(_StubManager(record), "j1")  # type: ignore[arg-type]
     assert result["checked"] == 0
-    assert result["all_verified"] is True
+    assert result["all_verified"] is False
+    assert result["verification_state"] == "no_artifacts"
 
 
 def test_validate_refuses_unfinished_job(tmp_path: Path) -> None:
@@ -128,3 +129,28 @@ def test_validate_refuses_unfinished_job(tmp_path: Path) -> None:
 def test_validate_txt_passes_without_signature(tmp_path: Path) -> None:
     result = _validate(tmp_path, "TXT", "한글 본문 그대로\n".encode())
     assert result["all_verified"] is True
+
+
+def test_validate_html_distinguishes_body_and_assets(tmp_path: Path) -> None:
+    html = tmp_path / "main.htm"
+    asset = tmp_path / "main.css"
+    html.write_text("<html>body</html>", encoding="utf-8-sig")
+    asset.write_text("body {}", encoding="utf-8")
+    item = {
+        "status": "성공",
+        "outputs": [str(html), str(asset)],
+        "artifact_roles": {str(html): "primary", str(asset): "auxiliary"},
+    }
+    manager = _StubManager(_StubRecord("j1", "succeeded", "HTML", [item]))
+    assert validate_job_outputs(manager, "j1")["all_verified"]  # type: ignore[arg-type]
+    del item["artifact_roles"]
+    assert validate_job_outputs(manager, "j1")["all_verified"]  # type: ignore[arg-type]
+    asset.unlink()
+    result = validate_job_outputs(manager, "j1")  # type: ignore[arg-type]
+    assert result["verification_state"] == "failed"
+    assert result["invalid"][0]["path"] == str(asset)
+
+
+def test_validate_rejects_truncated_hwpx(tmp_path: Path) -> None:
+    result = _validate(tmp_path, "HWPX", b"PK\x03\x04")
+    assert result["verification_state"] == "failed"

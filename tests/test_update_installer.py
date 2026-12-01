@@ -370,6 +370,52 @@ def test_apply_staged_update_recovers_interrupted_swap(tmp_path: Path) -> None:
     assert not staged.exists()
 
 
+@pytest.mark.parametrize("copy_ok", [True, False])
+def test_stage_update_on_target_volume_before_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copy_ok: bool
+) -> None:
+    from hwpmate.services import update_installer
+
+    target_dir = tmp_path / "installed"
+    target_dir.mkdir()
+    target = target_dir / "target.exe"
+    backup = target_dir / "backup.bak"
+    source = tmp_path / "staged.exe"
+    old, new = b"installed app", b"replacement app"
+    target.write_bytes(old)
+    source.write_bytes(new)
+    monkeypatch.setattr(update_installer, "_same_update_volume", lambda *_: False)
+    original_replace = update_installer._replace_with_retry
+
+    def replace_from_target_volume(src, dest, **kwargs):
+        assert src != source
+        assert target_dir in src.parents
+        original_replace(src, dest, **kwargs)
+
+    monkeypatch.setattr(update_installer, "_replace_with_retry", replace_from_target_volume)
+
+    def apply() -> None:
+        apply_staged_update(
+            target=target, staged=source, backup=backup,
+            expected_size=len(new), expected_sha256=hashlib.sha256(new).hexdigest(),
+            smoke_runner=lambda path: path.read_bytes() == new, replace_delay=0,
+        )
+
+    if copy_ok:
+        apply()
+        assert target.read_bytes() == new and backup.read_bytes() == old
+        assert not source.exists()
+    else:
+        def corrupt_copy(src, dest):
+            dest.write(b"X" * len(new))
+
+        monkeypatch.setattr(update_installer.shutil, "copyfileobj", corrupt_copy)
+        with pytest.raises(ValueError, match="해시"):
+            apply()
+        assert target.read_bytes() == old and not backup.exists()
+        assert source.read_bytes() == new
+
+
 def test_apply_staged_update_recovers_interrupted_swap_with_glob_backup(
     tmp_path: Path,
 ) -> None:

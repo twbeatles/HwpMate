@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -165,12 +166,20 @@ def com_path_candidates(path: str | Path) -> list[str]:
     return [extended, primary]
 
 
+def summarize_scan_errors(errors: list[OSError]) -> str:
+    if not errors:
+        return ""
+    sample = ", ".join(str(error.filename or error) for error in errors[:3])
+    return f"읽을 수 없는 스캔 경로 {len(errors)}개를 제외했습니다: {sample}"
+
+
 def iter_supported_files(
     root_path: Path,
     include_sub: bool = True,
     allowed_exts: Iterable[str] | None = None,
     cancel_checker: Callable[[], bool] | None = None,
     excluded_dir_names: Iterable[str] | None = None,
+    on_error: Callable[[OSError], None] | None = None,
 ) -> Iterable[Path]:
     """단일 패스로 지원 확장자 파일을 순회"""
     allowed = {ext.lower() for ext in (allowed_exts or SUPPORTED_EXTENSIONS)}
@@ -178,20 +187,27 @@ def iter_supported_files(
         name.lower() for name in (excluded_dir_names or (BACKUP_DIR_NAME,))
     }
 
+    def report_error(error: OSError) -> None:
+        logger.debug("파일 스캔 실패: %s", error)
+        if on_error is not None:
+            on_error(error)
+
     try:
-        if root_path.is_file():
+        mode = root_path.stat().st_mode
+        if stat.S_ISREG(mode):
             if root_path.suffix.lower() in allowed:
                 yield root_path
             return
-    except OSError:
+    except OSError as error:
+        report_error(error)
         return
 
-    if not root_path.is_dir():
+    if not stat.S_ISDIR(mode):
         return
 
     if include_sub:
         try:
-            for dirpath, dirnames, filenames in os.walk(root_path):
+            for dirpath, dirnames, filenames in os.walk(root_path, onerror=report_error):
                 if cancel_checker and cancel_checker():
                     return
                 dirnames[:] = [
@@ -206,7 +222,7 @@ def iter_supported_files(
                     if ext.lower() in allowed:
                         yield Path(dirpath) / filename
         except OSError as e:
-            logger.debug(f"하위 폴더 스캔 실패: {root_path} - {e}")
+            report_error(e)
         return
 
     try:
@@ -214,10 +230,15 @@ def iter_supported_files(
             for entry in entries:
                 if cancel_checker and cancel_checker():
                     return
-                if not entry.is_file():
+                try:
+                    is_file = entry.is_file()
+                except OSError as error:
+                    report_error(error)
+                    continue
+                if not is_file:
                     continue
                 _, ext = os.path.splitext(entry.name)
                 if ext.lower() in allowed:
                     yield Path(entry.path)
     except OSError as e:
-        logger.debug(f"폴더 스캔 실패: {root_path} - {e}")
+        report_error(e)

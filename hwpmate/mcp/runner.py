@@ -142,7 +142,7 @@ def _write_limited(path: Path, data: bytes, limit_kb: int) -> None:
             handle.write(b"\n...[truncated]...")
 
 
-def _terminate_process_tree(process: subprocess.Popen) -> None:
+def terminate_cli_process_tree(process: subprocess.Popen) -> None:
     """CLI와 그 자식(onefile 부트로더가 띄운 실제 Python 프로세스 등)을 종료한다."""
     if os.name == "nt":
         try:
@@ -197,7 +197,7 @@ def run_cli(
     except subprocess.TimeoutExpired:
         timed_out = True
         returncode = 124
-        _terminate_process_tree(process)
+        terminate_cli_process_tree(process)
         try:
             stdout_data, stderr_data = process.communicate(timeout=_KILL_GRACE_SECONDS)
         except subprocess.TimeoutExpired:

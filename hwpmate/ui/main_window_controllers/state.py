@@ -33,6 +33,7 @@ class MainWindowState:
     folder_scan_folder: str = ""
     folder_scan_include_sub: bool = True
     folder_scan_files: list[str] = field(default_factory=list)
+    folder_scan_warning: str = ""
     folder_scan_accum: list[str] = field(default_factory=list)
     folder_scan_ready: bool = False
     folder_scan_ready_at: float | None = None

@@ -250,6 +250,17 @@ class ConversionSummary:
         return sorted(self.tasks, key=lambda task: str(task.input_file).lower())
 
     def to_json_dict(self) -> dict[str, Any]:
+        from .services.artifact_policy import is_html_document
+
+        tasks = []
+        for task in self.sorted_tasks():
+            record = task.to_json_record()
+            if self.format_type == "HTML":
+                record["artifact_roles"] = {
+                    str(path): "primary" if is_html_document(path, task.output_file) else "auxiliary"
+                    for path in task.created_files
+                }
+            tasks.append(record)
         return {
             "summary": {
                 "format_type": self.format_type,
@@ -262,5 +273,5 @@ class ConversionSummary:
                 "progid_used": self.progid_used,
                 "warnings": list(self.warnings),
             },
-            "tasks": [task.to_json_record() for task in self.sorted_tasks()],
+            "tasks": tasks,
         }

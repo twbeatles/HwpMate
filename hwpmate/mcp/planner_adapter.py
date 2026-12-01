@@ -306,6 +306,17 @@ def preview_conversion(
     }
 
 
+def require_unchanged_input(path: Path, revision: list[int] | None) -> None:
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise McpError("PLAN_STALE", f"입력 파일을 다시 확인할 수 없습니다: {path.name} ({exc})") from exc
+    if revision != [stat.st_size, stat.st_mtime_ns]:
+        raise McpError(
+            "PLAN_STALE", f"입력 파일이 변경되었습니다: {path.name}. 다시 preview를 요청하세요."
+        )
+
+
 def get_plan(plan_id: str) -> PlanRecord:
     now = datetime.now(timezone.utc)
     with _plans_lock:
@@ -316,25 +327,8 @@ def get_plan(plan_id: str) -> PlanRecord:
                 "PLAN_EXPIRED",
                 "계획이 만료되었거나 존재하지 않습니다. 다시 preview를 요청하세요.",
             )
-    try:
-        current = [
-            (
-                entry.input_file,
-                Path(entry.input_file).stat().st_size,
-                Path(entry.input_file).stat().st_mtime_ns,
-            )
-            for entry in record.entries
-        ]
-    except OSError as exc:
-        raise McpError(
-            "PLAN_STALE", f"입력 파일이 변경·삭제되어 계획을 사용할 수 없습니다: {exc}"
-        ) from exc
-    for entry, (path, size, mtime_ns) in zip(record.entries, current, strict=False):
-        if entry.input_file != path or entry.size != size or entry.mtime_ns != mtime_ns:
-            raise McpError(
-                "PLAN_STALE",
-                "입력 파일이 변경되어 계획을 사용할 수 없습니다. 다시 preview를 요청하세요.",
-            )
+    for entry in record.entries:
+        require_unchanged_input(Path(entry.input_file), [entry.size, entry.mtime_ns])
     return record
 
 

@@ -21,7 +21,7 @@ from . import MCP_SCHEMA_VERSION
 from .config import McpConfig
 from .errors import McpError
 from .logging_utils import setup_stderr_logging
-from .planner_adapter import PlanRecord
+from .planner_adapter import PlanRecord, require_unchanged_input
 from .report_reader import classify_job, read_cli_report
 from .runner import (
     build_cli_argv,
@@ -95,6 +95,7 @@ class JobRecord:
     format: str = ""
     output_dir: str = ""
     inputs: list[str] = field(default_factory=list)
+    input_revisions: dict[str, list[int]] = field(default_factory=dict)
     idempotency_key: str = ""
     plan_hash: str = ""
     state: str = "queued"
@@ -314,6 +315,7 @@ class JobManager:
                 format=plan.format,
                 output_dir=plan.output_dir,
                 inputs=[entry.input_file for entry in plan.entries],
+                input_revisions={entry.input_file: [entry.size, entry.mtime_ns] for entry in plan.entries},
                 idempotency_key=key,
                 plan_hash=digest,
                 state="queued",
@@ -423,11 +425,14 @@ class JobManager:
         base, _ = resolve_cli_executable(cfg)
         busy_seen = False
         com_unavailable_seen = False
+        stale_seen = False
         for index, input_file in enumerate(record.inputs):
             try:
                 # 계획 이후 경로가 reparse point 등으로 바뀌었는지 실행 직전에 다시 확인한다.
-                recheck_input(cfg, input_file)
+                resolved = recheck_input(cfg, input_file)
+                require_unchanged_input(resolved, record.input_revisions.get(input_file))
             except McpError as exc:
+                stale_seen |= exc.code == "PLAN_STALE"
                 self._append_failure(record, input_file, f"{exc.code}: {exc.message}")
                 continue
             step_name = f"step-{index:03d}"
@@ -528,7 +533,9 @@ class JobManager:
             state, _ = classify_job(0, overall)
             record.state = state
             if state in ("failed", "partially_failed"):
-                if com_unavailable_seen and record.success_count == 0:
+                if stale_seen:
+                    record.error = {"code": "PLAN_STALE", "message": "변경된 입력은 실행하지 않았습니다. 다시 preview 후 제출하세요."}
+                elif com_unavailable_seen and record.success_count == 0:
                     record.error = {
                         "code": "HANCOM_UNAVAILABLE",
                         "message": "한글 COM 초기화에 실패했습니다. 한컴오피스 한글 설치·실행 상태를 확인하세요.",

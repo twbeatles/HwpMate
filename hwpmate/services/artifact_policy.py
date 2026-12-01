@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 
 from ..constants import BACKUP_DIR_NAME, SUPPORTED_EXTENSIONS
 
@@ -35,6 +37,59 @@ def is_html_asset_dir_name(name: str, stem: str) -> bool:
     if not stem_key:
         return False
     return name.lower() in {stem_key + suffix for suffix in _HTML_ASSET_DIR_SUFFIXES}
+
+
+def is_html_document(path: Path, output_file: Path) -> bool:
+    return (
+        path.parent == output_file.parent
+        and path.stem.casefold() == output_file.stem.casefold()
+        and path.suffix.lower() in {".html", ".htm"}
+    )
+
+
+def is_valid_hwpx_file(path: Path) -> bool:
+    """Check the package and its declared document sections without extracting files."""
+    try:
+        with ZipFile(path) as archive:
+            with archive.open("mimetype") as mime:
+                if mime.read(20) != b"application/hwp+zip":
+                    return False
+            with archive.open("Contents/content.hpf") as container:
+                package = ElementTree.parse(container).getroot()
+            if package.tag.rsplit("}", 1)[-1] != "package":
+                return False
+            manifest = {
+                item.get("id"): item.get("href", "")
+                for item in package.findall("./{*}manifest/{*}item")
+            }
+            sections = [
+                manifest.get(item.get("idref"), "")
+                for item in package.findall("./{*}spine/{*}itemref")
+            ]
+            if not sections or not all(sections):
+                return False
+            names = set(archive.namelist())
+            header = "Contents/header.xml"
+            section_paths = {
+                section if section in names else f"Contents/{section}"
+                for section in sections
+            } - {header}
+            if not section_paths:
+                return False
+            documents = {name: "sec" for name in section_paths}
+            documents[header] = "head"
+            for name, root_name in documents.items():
+                with archive.open(name) as entry:
+                    nodes = ElementTree.iterparse(entry, events=("start", "end"))
+                    _, root = next(nodes)
+                    if root.tag.rsplit("}", 1)[-1] != root_name:
+                        return False
+                    for event, node in nodes:
+                        if event == "end":
+                            node.clear()
+            return True
+    except (BadZipFile, ElementTree.ParseError, KeyError, OSError, RuntimeError, ValueError, StopIteration):
+        return False
 
 
 def is_protected_source_path(path: Path) -> bool:

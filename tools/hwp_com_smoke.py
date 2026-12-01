@@ -24,6 +24,7 @@ from hwpmate.path_utils import com_path_candidates  # noqa: E402 -- sys.path boo
 from hwpmate.services.hwp_converter import HWPConverter, get_registered_hwp_progids  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_converter.artifact_snapshot import is_valid_hwp5_file  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_converter.com_types import HwpAutomation, is_com_failure_result  # noqa: E402 -- sys.path bootstrap above
+from hwpmate.services.hwp_converter.process_snapshot import _snapshot_hwp_pids  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_print_settings import is_valid_pdf_file  # noqa: E402 -- sys.path bootstrap above
 
 
@@ -53,7 +54,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run real HWP COM smoke conversions and write one JSON report."
     )
-    parser.add_argument("--input", required=True, help="Input .hwp or .hwpx file")
+    input_source = parser.add_mutually_exclusive_group(required=True)
+    input_source.add_argument("--input", help="Input .hwp or .hwpx file")
+    input_source.add_argument(
+        "--generate-fixtures", type=Path, metavar="NEW_DIRECTORY",
+        help="Generate synthetic sample.hwp and sample.hwpx in a new folder, then exit.",
+    )
     parser.add_argument(
         "--format", default="", help="Single output format (compatibility alias)"
     )
@@ -210,8 +216,43 @@ def run_smoke(
     return summary, int(summary.failed_count > 0 or failed_probe), checks
 
 
+def generate_fixtures(output: Path) -> None:
+    if _snapshot_hwp_pids():
+        raise RuntimeError("Close other Hangul windows before generating fixtures.")
+    manifest = ROOT / "docs/quality/com_evidence/fixture_manifest.json"
+    lines = json.loads(manifest.read_text(encoding="utf-8"))["lines"]
+    output.mkdir(parents=True, exist_ok=False)
+    converter = HWPConverter()
+    try:
+        converter.initialize()
+        editor = converter.hwp
+        if editor is None:
+            raise RuntimeError("Hangul COM is unavailable.")
+        set_text = getattr(editor, "SetTextFile", None)
+        if not callable(set_text) or not set_text("\r\n".join(lines), "TEXT", ""):
+            raise RuntimeError("Hangul could not insert the synthetic fixture text.")
+        for format_type in ("HWP", "HWPX"):
+            path = output / f"sample.{format_type.lower()}"
+            result = editor.SaveAs(str(path), format_type, "")
+            if is_com_failure_result(result) or not path.is_file():
+                raise RuntimeError(f"Hangul could not save {path.name}.")
+            print(path)
+    finally:
+        converter.cleanup()
+
+
 def main() -> int:
     args = parse_args()
+    if args.generate_fixtures is not None:
+        if not args.allow_non_admin and not is_admin():
+            print("HWP COM smoke requires elevation (or --allow-non-admin).", file=sys.stderr)
+            return 3
+        try:
+            generate_fixtures(args.generate_fixtures.resolve())
+        except (OSError, RuntimeError) as exc:
+            print(f"Fixture generation failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
     input_file = Path(args.input).resolve()
     if not input_file.is_file():
         print(f"Input file not found: {input_file}", file=sys.stderr)

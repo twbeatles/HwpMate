@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from .models import FormatSpec
 
-VERSION = "9.2.5"
+VERSION = "9.2.6"
 
 SUPPORTED_EXTENSIONS = (".hwp", ".hwpx")
 BACKUP_DIR_NAME = "backup"
@@ -70,6 +70,7 @@ FOLDER_SCAN_CACHE_SAMPLE_SIZE = 24
 WINDOWS_PATH_WARN_LENGTH = 240
 # 이 길이 이상은 Preflight 에서 변환 시작을 차단할 수 있음 (COM 호환)
 WINDOWS_PATH_BLOCK_LENGTH = 260
+COM_STAGING_PREFIX = ".h-"
 # 동일 stem 백업 파일 최대 보관 개수 기본값 (설정·UI 로 조정 가능, 1~100)
 BACKUP_MAX_FILES_PER_STEM = 20
 BACKUP_MAX_FILES_PER_STEM_MIN = 1

@@ -18,7 +18,7 @@ from ....constants import (
     SUPPORTED_EXTENSIONS,
 )
 from ....logging_config import get_logger
-from ....path_utils import canonicalize_path, make_path_key
+from ....path_utils import canonicalize_path, make_path_key, summarize_scan_errors
 from ....workers.file_scan_worker import FileScanWorker
 from ..state import MainWindowState
 
@@ -245,8 +245,10 @@ class FileSelectionController:
             )
 
     def on_scan_finished(self, total_found: int, canceled: bool) -> None:
-        if self.window.sender() is not self.state.scan_worker:
+        worker = self.state.scan_worker
+        if worker is None or self.window.sender() is not worker:
             return
+        scan_warning = "" if canceled else summarize_scan_errors(worker.scan_errors)
 
         elapsed = 0.0
         if self.state.scan_started_at is not None:
@@ -261,6 +263,8 @@ class FileSelectionController:
                 self.window.status_label.setText(
                     f"{self.state.scan_new_file_count}개 파일 추가됨 (총 {self.window.file_store.count}개)"
                 )
+            if scan_warning:
+                self.window.status_label.setText(f"{self.window.status_label.text()} · {scan_warning}")
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     f"파일 추가 스캔 완료: 발견={total_found}, 신규={self.state.scan_new_file_count}, "
@@ -274,6 +278,7 @@ class FileSelectionController:
                 self.window.status_label.setText("폴더 스캔이 취소되었습니다")
             else:
                 self.state.folder_scan_files = list(self.state.folder_scan_accum)
+                self.state.folder_scan_warning = scan_warning
                 self.state.folder_scan_ready = True
                 self.state.folder_scan_ready_at = time.perf_counter()
                 self.state.folder_scan_file_count = len(self.state.folder_scan_files)
@@ -292,6 +297,8 @@ class FileSelectionController:
                         f"📁 변환 가능 {self.state.scan_preview_count}개 "
                         f"(스캔 전체 {len(self.state.folder_scan_files)}개)"
                     )
+                if scan_warning:
+                    self.window.status_label.setText(f"{self.window.status_label.text()} · {scan_warning}")
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     f"폴더 미리보기 스캔 완료: 전체={len(self.state.folder_scan_files)}, "
@@ -325,6 +332,7 @@ class FileSelectionController:
         self.state.folder_scan_ready = False
         self.state.folder_scan_ready_at = None
         self.state.folder_scan_files = []
+        self.state.folder_scan_warning = ""
         self.state.folder_scan_accum = []
         self.state.folder_scan_dir_mtime = None
         self.state.folder_scan_file_count = 0

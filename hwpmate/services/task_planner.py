@@ -4,10 +4,16 @@ import datetime
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from ..constants import FORMAT_TYPES, MAX_FILENAME_COUNTER, SUPPORTED_EXTENSIONS
+from ..constants import COM_STAGING_PREFIX, FORMAT_TYPES, MAX_FILENAME_COUNTER, SUPPORTED_EXTENSIONS
 from ..logging_config import get_logger
 from ..models import ConversionTask, PlannedConversion
-from ..path_utils import canonicalize_path, check_write_permission, iter_supported_files
+from ..path_utils import (
+    canonicalize_path,
+    check_write_permission,
+    is_path_length_risky,
+    iter_supported_files,
+    summarize_scan_errors,
+)
 from .artifact_policy import (
     artifact_key,
     existing_artifact_conflicts,
@@ -40,6 +46,7 @@ class TaskPlanner:
         backup_max_files_per_stem: int = 20,
         pdf_export_mode: str = "saveas_first",
         folder_file_paths: Sequence[str] | None = None,
+        folder_scan_warning: str = "",
         auto_continue_compat_dialog: bool = True,
     ) -> PlannedConversion:
         tasks: list[ConversionTask] = []
@@ -68,6 +75,7 @@ class TaskPlanner:
                 ]
                 logger.debug(f"폴더 작업 수집(캐시): {len(input_files)}개")
             else:
+                scan_errors: list[OSError] = []
                 allowed_exts: set[str] = set(SUPPORTED_EXTENSIONS)
                 input_files = [
                     Path(canonicalize_path(str(p)))
@@ -75,12 +83,16 @@ class TaskPlanner:
                         folder,
                         include_sub=include_sub,
                         allowed_exts=allowed_exts,
+                        on_error=scan_errors.append,
                     )
                 ]
                 logger.debug(f"폴더 작업 수집(재스캔): {len(input_files)}개")
+                folder_scan_warning = summarize_scan_errors(scan_errors)
 
+            if folder_scan_warning:
+                warnings.append(folder_scan_warning)
             if not input_files:
-                raise ValueError("변환할 파일이 없습니다.")
+                raise ValueError("\n".join(["변환할 파일이 없습니다.", *warnings]))
 
             input_files = sorted(input_files, key=lambda p: str(p).lower())
 
@@ -130,7 +142,7 @@ class TaskPlanner:
                 warnings.append(
                     f"동일 형식 {len(skipped_tasks)}개는 자동으로 건너뜁니다."
                 )
-            self._append_output_warnings(tasks, warnings, same_location=same_location)
+            self._append_output_warnings(tasks, warnings, same_location=same_location, format_type=format_type)
 
             return PlannedConversion(
                 format_type=format_type,
@@ -178,7 +190,7 @@ class TaskPlanner:
 
         if skipped_tasks:
             warnings.append(f"동일 형식 {len(skipped_tasks)}개는 자동으로 건너뜁니다.")
-        self._append_output_warnings(tasks, warnings, same_location=same_location)
+        self._append_output_warnings(tasks, warnings, same_location=same_location, format_type=format_type)
 
         return PlannedConversion(
             format_type=format_type,
@@ -304,7 +316,16 @@ class TaskPlanner:
         warnings: list[str],
         *,
         same_location: bool,
+        format_type: str,
     ) -> None:
+        staging_name = {"PDF": "print.pdf", "HWP": "o.hwp"}.get(format_type)
+        if staging_name is not None:
+            count = sum(
+                is_path_length_risky(task.output_file.parent / (COM_STAGING_PREFIX + "00000000") / staging_name)
+                for task in tasks
+            )
+            if count:
+                warnings.append(f"임시 출력 경로가 긴 작업 {count}개가 있습니다. 변환이 실패하면 더 짧은 출력 폴더를 선택하세요.")
         if not same_location:
             return
 

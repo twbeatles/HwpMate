@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 from ...constants import (
+    COM_STAGING_PREFIX,
     DEFAULT_OPEN_ARGS,
     DOCUMENT_LOAD_DELAY,
     FORMAT_TYPES,
@@ -21,6 +22,7 @@ from ...constants import (
 )
 from ...logging_config import get_logger
 from ...path_utils import com_path_candidates
+from ..artifact_policy import is_html_document
 from ..hwp_print_settings import (
     EXPORT_METHOD_SAVEAS_2,
     EXPORT_METHOD_SAVEAS_3,
@@ -29,7 +31,6 @@ from ..hwp_print_settings import (
     apply_default_print_settings,
     is_valid_pdf_file,
     normalize_pdf_export_mode,
-    remove_incomplete_output,
     try_export_pdf_via_print_to_pdf_ex,
     uses_print_settings_control,
 )
@@ -126,6 +127,7 @@ class HWPConverter:
         self.last_export_method: str | None = None
         # PDF 내보내기 전략 (saveas_first | print_to_pdf_ex_first)
         self.pdf_export_mode: str = PDF_EXPORT_SAVEAS_FIRST
+        self._overwrite_pdf_output = True
         # 「호환 문서(배치가 변경될 수 있습니다)」 확인 창 자동 계속 (소유 PID 한정)
         self.auto_continue_compat_dialogs: bool = True
         self.compat_dialog_responses: int = 0
@@ -344,6 +346,9 @@ class HWPConverter:
         except Exception as e:
             logger.debug(f"한글 UI 억제 실패(무시): {e}")
 
+    def set_pdf_overwrite(self, overwrite: bool) -> None:
+        self._overwrite_pdf_output = overwrite
+
     def convert_file(
         self,
         input_path,
@@ -409,13 +414,17 @@ class HWPConverter:
         try:
             # 산출물 검증용 논리 경로 (확장 접두 없는 Path)
             output_file = Path(str(output_path))
-            input_open_candidates = com_path_candidates(input_path)
-            output_save_candidates = com_path_candidates(output_file)
+            format_key = str(format_type).upper()
             self.last_created_files = []
             self.last_output_size = None
             self.last_output_mtime = None
             self.last_save_format = None
             self.last_export_method = None
+            previous_pdf = _snapshot_file(output_file) if format_key == "PDF" else None
+            if previous_pdf is not None and not self._overwrite_pdf_output:
+                return False, f"출력 경로에 이미 파일이 있습니다: {output_file.name}"
+            input_open_candidates = com_path_candidates(input_path)
+            output_save_candidates = com_path_candidates(output_file)
 
             # 일부 환경에서 Open 직전 재등록이 파일 경로 승인 훅을 안정화함
             try:
@@ -458,7 +467,6 @@ class HWPConverter:
                     pass
                 return False, "사용자 취소"
 
-            format_key = str(format_type).upper()
             format_info = FORMAT_TYPES.get(format_key, FORMAT_TYPES["PDF"])
             save_format_candidates = format_info.save_format_candidates
             self.last_save_format = save_format_candidates[0]
@@ -494,11 +502,11 @@ class HWPConverter:
             exported = False
             pdf_mode = normalize_pdf_export_mode(self.pdf_export_mode)
 
-            def _try_print_to_pdf() -> bool:
+            def _try_print_to_pdf(paths: list[str]) -> bool:
                 """PrintToPDFEx/RunToPDF (물리 Print Execute 없음)."""
                 if _cancelled():
                     return False
-                for output_str in output_save_candidates:
+                for output_str in paths:
                     if _cancelled():
                         return False
                     try:
@@ -588,32 +596,51 @@ class HWPConverter:
                 self.last_export_method = EXPORT_METHOD_GET_TEXT_FILE_HWP
                 return True
 
-            # PDF 전략:
-            # - saveas_first(기본): 용지 품질 우선 → SaveAs 후 실패 시 PrintToPDFEx
-            # - print_to_pdf_ex_first: 모아찍기 완화 우선 → PrintToPDFEx 1패스 후 SaveAs
-            used_print_path = False
-            used_saveas_path = False
             if format_key == "PDF":
+                engines = [(_try_saveas, "save.pdf"), (_try_print_to_pdf, "print.pdf")]
                 if pdf_mode == PDF_EXPORT_PRINT_TO_PDF_EX_FIRST:
-                    if _try_print_to_pdf():
+                    engines.reverse()
+                with TemporaryDirectory(
+                    prefix=COM_STAGING_PREFIX, dir=output_file.parent, ignore_cleanup_errors=True
+                ) as temp_dir:
+                    for export, name in engines:
+                        if _cancelled():
+                            break
+                        staged = Path(temp_dir) / name
+                        if not export(com_path_candidates(staged)):
+                            continue
+                        staged_snapshot = _snapshot_file(staged)
+                        if staged_snapshot is None:
+                            continue
+                        if staged_snapshot.size == 0:
+                            save_error = f"출력 파일이 비어 있습니다: {output_file.name}"
+                            continue
+                        if not is_valid_pdf_file(staged):
+                            save_error = f"유효한 PDF가 아닙니다 (매직/크기 검사 실패): {output_file.name}"
+                            continue
+                        if _cancelled():
+                            break
+                        if _snapshot_file(output_file) != previous_pdf:
+                            raise FileExistsError(f"변환 중 출력 경로가 변경되었습니다. {output_file.name}")
+                        if previous_pdf is not None:
+                            staged.replace(output_file)
+                        elif os.name == "nt":
+                            staged.rename(output_file)
+                        else:
+                            os.link(staged, output_file)
                         exported = True
-                        used_print_path = True
-                    elif _try_saveas():
-                        exported = True
-                        used_saveas_path = True
-                else:
-                    if _try_saveas():
-                        exported = True
-                        used_saveas_path = True
-                    elif _try_print_to_pdf():
-                        exported = True
-                        used_print_path = True
+                        break
+                    if not exported and save_error is None:
+                        if previous_pdf is not None:
+                            save_error = f"출력 파일이 갱신되지 않았습니다: {output_file.name}"
+                        else:
+                            save_error = f"유효한 PDF가 생성되지 않았습니다: {output_file.name}"
             elif format_key == "HWP":
                 if Path(input_path).resolve() == output_file.resolve():
                     raise ValueError("원본 문서와 HWP 출력 경로가 같습니다.")
                 # 한글이 다른 확장자나 이름으로 저장해도 이번 시도의 임시 폴더에만 남는다.
-                with TemporaryDirectory(prefix=".hwpmate-", dir=output_file.parent) as temp_dir:
-                    staged = Path(temp_dir) / output_file.name
+                with TemporaryDirectory(prefix=COM_STAGING_PREFIX, dir=output_file.parent) as temp_dir:
+                    staged = Path(temp_dir) / "o.hwp"
                     try:
                         if _try_saveas(com_path_candidates(staged)):
                             save_error = validate_document_signature(staged, "HWP")
@@ -644,9 +671,7 @@ class HWPConverter:
                     else:
                         exported = False
             else:
-                if _try_saveas():
-                    exported = True
-                    used_saveas_path = True
+                exported = _try_saveas()
 
             if not exported:
                 if not document_close_attempted:
@@ -656,7 +681,7 @@ class HWPConverter:
                         pass
                 if _cancelled():
                     return False, "사용자 취소"
-                if format_key != "HWP":
+                if format_key not in {"HWP", "PDF"}:
                     _cleanup_failed_artifacts()
                 return False, save_error or "내보내기 실패"
 
@@ -678,6 +703,10 @@ class HWPConverter:
                         None,
                     )
                 changed = _changed_artifacts(before_artifacts, after)
+                if format_key == "HTML" and not any(
+                    is_html_document(path, output_file) for path in changed
+                ):
+                    return False, f"HTML 본문이 생성되거나 갱신되지 않았습니다: {output_file.name}", [], None
                 if not changed:
                     return (
                         False,
@@ -689,80 +718,23 @@ class HWPConverter:
 
             ok, artifact_error, changed_files, after_artifacts = _artifact_ok()
             if not ok:
-                # SaveAs 가 성공처럼 보였으나 산출물이 없으면 Print 폴백 1회
-                recovered = False
-                if (
-                    format_key == "PDF"
-                    and used_saveas_path
-                    and not used_print_path
-                    and not _cancelled()
-                ):
-                    if _try_print_to_pdf():
-                        used_print_path = True
-                        ok, artifact_error, changed_files, after_artifacts = (
-                            _artifact_ok()
-                        )
-                        recovered = ok
-                if not recovered:
+                if not document_close_attempted:
                     try:
                         hwp.Clear(option=1)
                     except Exception:
                         pass
-                    if _cancelled():
-                        return False, "사용자 취소"
-                    if format_key != "HWP":
-                        _cleanup_failed_artifacts()
-                    return False, artifact_error
-
-            # PDF: SaveAs 경로도 %PDF 매직 검증. 실패 시 아직 안 쓴 폴백 경로 1회 시도.
-            if format_key == "PDF":
-                pdf_check = (
-                    output_file if output_file in changed_files else changed_files[0]
-                )
-                if not is_valid_pdf_file(pdf_check):
-                    logger.warning(
-                        f"PDF 매직/크기 검증 실패 (method={self.last_export_method}): {pdf_check}"
-                    )
-                    before_ns = None
-                    before_sz = None
-                    prev = before_artifacts.get(pdf_check)
-                    if prev is not None:
-                        before_ns = prev.mtime_ns
-                        before_sz = prev.size
-                    remove_incomplete_output(
-                        pdf_check,
-                        before_mtime_ns=before_ns,
-                        before_size=before_sz,
-                    )
-                    recovered = False
-                    if used_saveas_path and not used_print_path and not _cancelled():
-                        if _try_print_to_pdf():
-                            ok2, err2, changed_files, after_artifacts = _artifact_ok()
-                            if ok2 and is_valid_pdf_file(
-                                output_file
-                                if output_file in changed_files
-                                else changed_files[0]
-                            ):
-                                recovered = True
-                            elif not ok2:
-                                artifact_error = err2
-                    if not recovered:
-                        try:
-                            hwp.Clear(option=1)
-                        except Exception:
-                            pass
-                        if _cancelled():
-                            return False, "사용자 취소"
-                        _cleanup_failed_artifacts()
-                        return False, (
-                            artifact_error
-                            or f"유효한 PDF가 아닙니다 (매직/크기 검사 실패): {pdf_check.name}"
-                        )
+                if _cancelled():
+                    return False, "사용자 취소"
+                if format_key not in {"HWP", "PDF"}:
+                    _cleanup_failed_artifacts()
+                return False, artifact_error
 
             assert after_artifacts is not None
             representative = (
                 output_file if output_file in changed_files else changed_files[0]
             )
+            if format_key == "HTML":
+                representative = next(path for path in changed_files if is_html_document(path, output_file))
             if format_key == "HWPX":
                 sig_error = validate_document_signature(representative, format_key)
                 if sig_error is not None:

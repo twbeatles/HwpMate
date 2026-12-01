@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ..services.artifact_policy import is_html_document
 from .errors import McpError
 
 _REQUIRED_SUMMARY_KEYS = {
@@ -60,15 +61,23 @@ def read_cli_report(report_path: Path) -> dict:
         outputs = list(created) if isinstance(created, list) else [str(created)]
         if not outputs:
             outputs = [str(task.get("output_file", ""))]
-        items.append(
-            {
+        item = {
                 "input": str(task.get("input_file", "")),
                 "outputs": [str(path) for path in outputs],
                 "status": str(task.get("status", "")),
                 "detail": str(task.get("detail", "")),
                 "retry_count": task.get("retry_count", 0),
-            }
-        )
+        }
+        if summary.get("format_type") == "HTML":
+            roles = task.get("artifact_roles")
+            if not isinstance(roles, dict):
+                target = Path(str(task.get("output_file", "")))
+                roles = {
+                    str(path): "primary" if is_html_document(Path(path), target) else "auxiliary"
+                    for path in item["outputs"]
+                }
+            item["artifact_roles"] = roles
+        items.append(item)
     return {
         "summary": {key: summary.get(key) for key in sorted(_REQUIRED_SUMMARY_KEYS)},
         "warnings": list(summary.get("warnings", []) or []),

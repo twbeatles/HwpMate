@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import sys
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -216,6 +218,25 @@ def run_stdio(cfg: McpConfig) -> None:
         raise SystemExit("MCP 서버가 비활성화되어 있습니다 (mcp.enabled=false).")
     if cfg.transport != "stdio":
         raise SystemExit(f"지원하지 않는 transport: {cfg.transport} (stdio만 지원)")
-    server = create_server(cfg)
-    logger.info("HwpMate MCP stdio 서버 시작")
-    server.run(transport="stdio")
+    job_dir = cfg.effective_job_dir().resolve()
+    job_dir.mkdir(parents=True, exist_ok=True)
+    # OS releases the lock if the server exits unexpectedly. Keep the lock file
+    # in place so two processes can never lock different files for this directory.
+    with (job_dir / ".server.lock").open("a+b") as lock:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise
+            raise McpError("JOB_STORE_BUSY", f"다른 MCP 서버가 작업 폴더를 사용 중입니다: {job_dir}") from exc
+        server = create_server(cfg)
+        logger.info("HwpMate MCP stdio 서버 시작")
+        server.run(transport="stdio")

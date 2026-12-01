@@ -1,16 +1,38 @@
 # HWP COM 수동 검증 체크리스트
 
-- 대상 버전: HwpMate v9.1.2
+- 대상: 현재 소스 및 해당 릴리스 빌드
 - 목적: 단위 테스트로 확인하기 어려운 한컴오피스 한글 COM 자동화, 관리자 권한 GUI, 실제 파일 저장 동작을 배포 전 확인합니다.
 
 ## 준비
 
 - Windows 10/11 64-bit
-- Python 3.10 이상 또는 `HWP변환기_v9.1.2.exe` (릴리즈: `HwpMate-v9.1.2.exe`)
+- Python 3.10 이상 또는 검증 대상 포터블 EXE
 - 한컴오피스 한글 2018 이상 설치
 - 관리자 권한으로 앱 실행
 - 테스트용 `.hwp`, `.hwpx` 문서 각 1개 이상
 - CLI 보조 검증 시 관리자 권한 PowerShell에서 `python tools/hwp_com_smoke.py --input <샘플.hwp> --format PDF --output-dir <출력폴더>` 실행
+
+실제 문서 없이 재현하려면 설치된 한글에서 합성 문서 두 개를 생성한다. 생성기는 고정된 90줄 입력을 사용하며, 파일 해시와 저장 메타데이터는 한글 버전 및 실행 환경에 따라 달라진다.
+
+```powershell
+$qaInput = Join-Path $env:TEMP ('hwpmate-qa-' + [guid]::NewGuid())
+python tools/hwp_com_smoke.py --generate-fixtures $qaInput
+python tools/hwp_com_smoke.py --input (Join-Path $qaInput 'sample.hwp') --formats PDF,DOCX,HWPX,HTML,PNG --output-dir (Join-Path $qaInput 'out')
+python tools/hwp_com_smoke.py --input (Join-Path $qaInput 'sample.hwpx') --formats HWP,PDF --output-dir (Join-Path $qaInput 'out-hwpx')
+```
+
+### 검증 환경과 기대 결과
+
+| 환경 | 확인할 동작 |
+| --- | --- |
+| Windows 10/11 x64, 지원 한글 2018/2020/2022/2024 설치 | 지원 버전별로 합성 HWP/HWPX 변환, PDF 양쪽 엔진, DOCX 확인 창, 3쪽 이미지, 출력 재개방을 확인한다. |
+| Windows 11 ARM64 | ARM64 소스 실행 환경 또는 배포 대상 ARM64 빌드와 지원 한글 조합을 기록한다. 폴더 스캔, 긴 경로, 출력 검증 및 소유 PID 정리를 확인한다. |
+| Windows의 한글 2022 교육기관용 12.0.0.4645 | 별도 HWP 저장 유지 모드에 대해 아래 전용 점검을 실행한다. |
+| 폐기 가능한 Windows 배포 VM | 사용자 데이터와 다른 NTFS 볼륨에 포터블 EXE를 배치한다. 서명된 업데이트 적용과 결과 실행을 확인한다. 복사 실패와 스모크 실패를 각각 주입해 이전 EXE가 유지되는지 확인한다. |
+| Linux/macOS MCP | stdio 기능 조회와 두 프로세스의 작업 폴더 잠금을 확인한다. 변환 제출은 `PLATFORM_UNSUPPORTED`로 끝나야 한다. |
+
+- [ ] 실패한 PDF 덮어쓰기, 교체 전 취소, 교체 직전 외부 파일 생성을 모의해 기존 또는 외부 출력의 바이트가 유지되는지 비교한다.
+- [ ] 250자, 259자, 260자 경계의 경로에서 HWP 임시 출력 이름과 최종 경로를 확인한다. GUI가 긴 경로를 사전 점검에서 안내하고, CLI가 실제 저장 실패와 정상 결과를 구분하는지 기록한다.
 
 ## 기본 실행
 

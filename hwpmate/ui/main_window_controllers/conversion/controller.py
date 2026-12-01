@@ -22,7 +22,6 @@ from ....constants import (
 from ....logging_config import get_logger
 from ....models import ConversionSummary, ConversionTask, PlannedConversion
 from ....path_utils import check_write_permission, is_valid_path_name
-from ....services.task_planner import count_protected_source_renames
 from ...dialogs.preflight import exclude_preflight_blocked_tasks
 from ....services.hwp_print_settings import (
     PDF_EXPORT_SAVEAS_FIRST,
@@ -206,9 +205,12 @@ class ConversionController:
                 )
             )
             if not ok:
+                scan_warning = self.state.folder_scan_warning
                 self.window.file_selection_controller.invalidate_folder_scan_cache()
                 raise ValueError(
-                    f"{reason}\n폴더를 다시 선택하거나 미리보기 스캔 후 변환하세요."
+                    "\n".join(filter(None, (
+                        reason, scan_warning, "폴더를 다시 선택하거나 미리보기 스캔 후 변환하세요."
+                    )))
                 )
         return self.window.task_planner.build_tasks(
             is_folder_mode=is_folder_mode,
@@ -224,6 +226,7 @@ class ConversionController:
             backup_max_files_per_stem=self._backup_max_files_from_ui(),
             pdf_export_mode=self._pdf_export_mode_from_ui(),
             folder_file_paths=folder_file_paths if is_folder_mode else None,
+            folder_scan_warning=self.state.folder_scan_warning if is_folder_mode else "",
             auto_continue_compat_dialog=self._auto_continue_compat_from_ui(),
         )
 

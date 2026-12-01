@@ -77,6 +77,35 @@ def test_submit_status_result_roundtrip(
     assert status["success_count"] == 2
 
 
+def test_job_rechecks_later_input_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hwpmate.mcp import jobs
+
+    monkeypatch.setenv("HWPMATE_FAKECLI_MODE", "ok")
+    source = _seed(tmp_path, ["a.hwp", "b.hwp"])
+    cfg = _cfg(tmp_path)
+    manager = JobManager(cfg)
+    actual_run = jobs.run_cli
+    launched: list[str] = []
+
+    def run_first_and_change_next(cfg, **kwargs):
+        argv = kwargs["argv"]
+        launched.append(argv[argv.index("--input") + 1])
+        result = actual_run(cfg, **kwargs)
+        (source / "b.hwp").write_bytes(b"changed after approval")
+        return result
+
+    monkeypatch.setattr(jobs, "run_cli", run_first_and_change_next)
+    record, _ = _submit_ok(manager, cfg, source, str(tmp_path / "out"), "changed")
+    result = wait_for_state(manager, record.job_id, timeout_seconds=60)
+    assert launched == [str(source / "a.hwp")]
+    assert result.state == "partially_failed"
+    assert result.error["code"] == "PLAN_STALE"
+    assert result.success_count == 1 and result.failed_count == 1
+    assert not (tmp_path / "out" / "b.pdf").exists()
+
+
 def test_confirmation_required(tmp_path: Path) -> None:
     src = _seed(tmp_path, ["a.hwp"])
     cfg = _cfg(tmp_path)
