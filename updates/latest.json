@@ -1,10 +1,10 @@
 {
   "payload": {
-    "artifact_url": "https://github.com/twbeatles/HwpMate/releases/download/v9.2.5/HwpMate-v9.2.5.exe",
-    "expires_at": "2027-12-01T11:50:21Z",
-    "sha256": "528db95512912766b3318ccc8dc788065b9c5cb841cfa137e21a3553e161afda",
-    "size": 52458807,
-    "version": "9.2.5"
+    "artifact_url": "https://github.com/twbeatles/HwpMate/releases/download/v9.2.6/HwpMate-v9.2.6.exe",
+    "expires_at": "2027-12-01T12:59:40Z",
+    "sha256": "426996087ad7637c9428e4e7441c30c654da28532f1a6f88412643b9b4c23ce6",
+    "size": 52732711,
+    "version": "9.2.6"
   },
-  "signature": "NeOSKZSjyvCqA3XaPYmUGtytw655iKrZ7KLhMJo2DLSkMVNq3e0g3SxPFneHQJFa/R3LwJvs3fYjCv6/beXPCQ=="
+  "signature": "iaFAB3Rsf5PUshlUgW9CWIal8ddORFUKWG7SGJZ82HRS+sS4A/lPE2gF+KDSwm05nzCNLsO4FfUkRFQ7JcLSDg=="
 }
