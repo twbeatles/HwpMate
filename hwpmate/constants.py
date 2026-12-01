@@ -82,10 +82,20 @@ PREFLIGHT_DETAIL_MAX_TASKS = 80
 PREFLIGHT_READ_CHECK_MAX_TASKS = 48
 
 HWP_PROGIDS = [
+    "HWPFrame.HwpObject",
+    "HWPFrame.HwpObject.2",
+    "HWPFrame.HwpObject.1",
     "HWPControl.HwpCtrl.1",
     "HwpObject.HwpObject",
-    "HWPFrame.HwpObject",
 ]
+
+DEFAULT_OPEN_ARGS = (
+    "forceopen:true;lock:false;suspendpassword:true;"
+    "versionwarning:false;dsnotverify:true;noscript:true"
+)
+# MB_OK → OK. 추가 니블의 응답은 실측용 후보로 유지한다.
+HWP_MESSAGE_BOX_MODE = 0x00000001
+HWP_MESSAGE_BOX_MODE_CANDIDATE = 0x00011011
 
 # 한글 COM 허용/보안 창이 작업 표시줄 뒤로 가려질 때 사용자 안내
 HWP_PERMISSION_HINT = (

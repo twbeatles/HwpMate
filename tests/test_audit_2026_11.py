@@ -70,6 +70,7 @@ def test_select_com_launched_pids_without_table_keeps_candidates(monkeypatch) ->
 
     monkeypatch.setattr(process_snapshot, "_snapshot_process_table", lambda: None)
     assert select_com_launched_pids({200, 300}) == ({200, 300}, set())
+    assert select_com_launched_pids({200, 300}, allow_unknown=False) == (set(), {200, 300})
 
 
 class _DispatchHwp:

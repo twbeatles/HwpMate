@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import os
 import subprocess
 import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
-from ...constants import DOCUMENT_LOAD_DELAY, FORMAT_TYPES, HWP_PROGIDS
+from ...constants import (
+    DEFAULT_OPEN_ARGS,
+    DOCUMENT_LOAD_DELAY,
+    FORMAT_TYPES,
+    HWP_MESSAGE_BOX_MODE,
+    HWP_PROGIDS,
+)
 from ...logging_config import get_logger
 from ...path_utils import com_path_candidates
 from ..hwp_print_settings import (
@@ -31,6 +40,8 @@ from ..hwp_security_module import (
 from .artifact_snapshot import (
     _changed_artifacts,
     _snapshot_artifacts,
+    _snapshot_file,
+    is_valid_hwp5_file,
     remove_new_attempt_artifacts,
     validate_document_signature,
 )
@@ -42,6 +53,9 @@ from .process_snapshot import (
 )
 
 logger = get_logger(__name__)
+
+EXPORT_METHOD_SAVEAS_3_SAVESAMETIME = "saveas_3_savesametime"
+EXPORT_METHOD_GET_TEXT_FILE_HWP = "get_text_file_hwp"
 
 # 한컴 보안 모듈 RegisterModule 두 번째 인자 후보
 # (ensure_hwp_security_module 이 등록하는 별칭을 최우선)
@@ -115,6 +129,9 @@ class HWPConverter:
         # 「호환 문서(배치가 변경될 수 있습니다)」 확인 창 자동 계속 (소유 PID 한정)
         self.auto_continue_compat_dialogs: bool = True
         self.compat_dialog_responses: int = 0
+        self.open_args = DEFAULT_OPEN_ARGS
+        self.message_box_mode = HWP_MESSAGE_BOX_MODE
+        self.try_savesametime = True
         # 마지막 변환 호출에서 COM 연결 끊김(한글 프로세스 종료 등)이 감지됐는지
         self.connection_lost: bool = False
         # True only when this instance successfully called CoInitialize itself.
@@ -206,14 +223,16 @@ class HWPConverter:
                         f"{self.security_module_error}"
                     )
 
-                hwp.SetMessageBoxMode(0x00000001)
+                hwp.SetMessageBoxMode(self.message_box_mode)
                 time.sleep(0.2)
                 after_pids = _snapshot_hwp_pids()
                 fail_count, fail_msg = get_snapshot_health()
                 self.snapshot_unreliable = fail_count > 0 and not after_pids and not before_pids
                 # 차집합만으로는 같은 시간 창에 사용자가 직접 연 한글도 섞일 수 있다.
                 # COM(DcomLaunch)이 띄운 프로세스만 소유로 확정한다.
-                self.owned_pids, foreign_pids = select_com_launched_pids(after_pids - before_pids)
+                self.owned_pids, foreign_pids = select_com_launched_pids(
+                    after_pids - before_pids, allow_unknown=False
+                )
                 if foreign_pids:
                     logger.warning(
                         "변환 시작 중 새로 실행된 한글 중 앱이 띄우지 않은 프로세스는 "
@@ -377,6 +396,7 @@ class HWPConverter:
         if not self.is_initialized or hwp is None:
             return False, "한글 객체가 초기화되지 않았습니다"
         self.connection_lost = False
+        document_close_attempted = False
 
         def _cancelled() -> bool:
             if cancel_check is None:
@@ -414,7 +434,7 @@ class HWPConverter:
             for input_str in input_open_candidates:
                 if _cancelled():
                     return False, "사용자 취소"
-                open_result = hwp.Open(input_str, "", "forceopen:true")
+                open_result = hwp.Open(input_str, "", self.open_args)
                 if not is_com_failure_result(open_result):
                     opened = True
                     if input_str != input_open_candidates[0]:
@@ -438,13 +458,13 @@ class HWPConverter:
                     pass
                 return False, "사용자 취소"
 
-            format_info = FORMAT_TYPES.get(format_type, FORMAT_TYPES["PDF"])
+            format_key = str(format_type).upper()
+            format_info = FORMAT_TYPES.get(format_key, FORMAT_TYPES["PDF"])
             save_format_candidates = format_info.save_format_candidates
             self.last_save_format = save_format_candidates[0]
 
             # PDF·이미지: 문서에 남은 모아찍기 등 인쇄설정을 1쪽씩으로 best-effort 리셋
             # (원본 디스크 파일은 저장하지 않음. 실패해도 변환은 계속)
-            format_key = str(format_type).upper()
             if uses_print_settings_control(format_key):
                 try:
                     if apply_default_print_settings(hwp):
@@ -500,53 +520,73 @@ class HWPConverter:
                         )
                 return False
 
-            def _try_saveas() -> bool:
+            def _try_saveas(paths: list[str] = output_save_candidates) -> bool:
                 nonlocal save_error
-                if _cancelled():
-                    return False
                 errors: list[str] = []
-                # 형식 문자열 후보 × 경로 후보 × (2-param → 3-param 폴백)
+                attempts: list[tuple[str, tuple[str, ...]]] = [
+                    (EXPORT_METHOD_SAVEAS_2, ()),
+                    (EXPORT_METHOD_SAVEAS_3, ("",)),
+                ]
+                if (
+                    self.try_savesametime
+                    and self.auto_continue_compat_dialogs
+                    and format_key in {"DOCX", "RTF"}
+                ):
+                    attempts.insert(
+                        0, (EXPORT_METHOD_SAVEAS_3_SAVESAMETIME, ("savesametime:true",))
+                    )
                 for format_name in save_format_candidates:
-                    for output_str in output_save_candidates:
-                        if _cancelled():
-                            return False
-                        try:
-                            save_result = hwp.SaveAs(output_str, format_name)
-                            if is_com_failure_result(save_result):
-                                raise RuntimeError(
-                                    f"SaveAs 2-param returned failure: {save_result!r}"
-                                )
-                            logger.debug(
-                                f"SaveAs 2-param 성공: {format_name} {output_str}"
-                            )
-                            self.last_save_format = format_name
-                            self.last_export_method = EXPORT_METHOD_SAVEAS_2
-                            return True
-                        except Exception as e1:
-                            logger.debug(
-                                f"SaveAs 2-param 실패 ({format_name} {output_str}): {e1}"
-                            )
+                    for output_str in paths:
+                        for method, options in attempts:
                             if _cancelled():
                                 return False
+                            bypass_compat = method == EXPORT_METHOD_SAVEAS_3_SAVESAMETIME
+                            previous = _snapshot_file(output_file) if bypass_compat else None
                             try:
-                                save_result = hwp.SaveAs(output_str, format_name, "")
+                                save_result = hwp.SaveAs(output_str, format_name, *options)
                                 if is_com_failure_result(save_result):
                                     raise RuntimeError(
-                                        f"SaveAs 3-param returned failure: {save_result!r}"
+                                        f"SaveAs returned failure: {save_result!r}"
                                     )
-                                logger.debug(
-                                    f"SaveAs 3-param 성공: {format_name} {output_str}"
-                                )
-                                self.last_save_format = format_name
-                                self.last_export_method = EXPORT_METHOD_SAVEAS_3
-                                return True
-                            except Exception as e2:
-                                errors.append(
-                                    f"{format_name} {output_str}: 2-param: {e1}, 3-param: {e2}"
-                                )
+                                if bypass_compat:
+                                    after = _snapshot_file(output_file)
+                                    if after is None or after.size <= 0 or after == previous:
+                                        raise RuntimeError("SaveAs returned without updating the output")
+                            except Exception as exc:
+                                if is_com_disconnect_error(exc):
+                                    raise
+                                detail = f"{format_name} {output_str} ({method}): {exc}"
+                                errors.append(detail)
+                                logger.debug(detail)
+                                continue
+                            self.last_save_format = format_name
+                            self.last_export_method = method
+                            return True
                 save_error = "; ".join(errors) if errors else "SaveAs 실패"
-                logger.error(f"모든 SaveAs 방식 실패: {save_error}")
+                if format_key == "HWP":
+                    logger.warning(f"HWP SaveAs 실패, GetTextFile 폴백 대상: {save_error}")
+                else:
+                    logger.error(f"모든 SaveAs 방식 실패: {save_error}")
                 return False
+
+            def _recover_hwp(staged: Path) -> bool:
+                nonlocal save_error
+                try:
+                    encoded = hwp.GetTextFile("HWP", "")
+                    if not isinstance(encoded, str):
+                        raise ValueError("한글이 Base64 문자열을 반환하지 않았습니다.")
+                    normalized = "".join(encoded.split()).rstrip("\0")
+                    staged.write_bytes(base64.b64decode(normalized, validate=True))
+                    if not is_valid_hwp5_file(staged):
+                        raise ValueError("HWP 5 구조 검사 실패")
+                except Exception as exc:
+                    if is_com_disconnect_error(exc):
+                        raise
+                    save_error = f"{save_error or 'SaveAs 실패'} / GetTextFile: {exc}"
+                    return False
+                self.last_save_format = "HWP"
+                self.last_export_method = EXPORT_METHOD_GET_TEXT_FILE_HWP
+                return True
 
             # PDF 전략:
             # - saveas_first(기본): 용지 품질 우선 → SaveAs 후 실패 시 PrintToPDFEx
@@ -568,19 +608,56 @@ class HWPConverter:
                     elif _try_print_to_pdf():
                         exported = True
                         used_print_path = True
+            elif format_key == "HWP":
+                if Path(input_path).resolve() == output_file.resolve():
+                    raise ValueError("원본 문서와 HWP 출력 경로가 같습니다.")
+                # 한글이 다른 확장자나 이름으로 저장해도 이번 시도의 임시 폴더에만 남는다.
+                with TemporaryDirectory(prefix=".hwpmate-", dir=output_file.parent) as temp_dir:
+                    staged = Path(temp_dir) / output_file.name
+                    try:
+                        if _try_saveas(com_path_candidates(staged)):
+                            save_error = validate_document_signature(staged, "HWP")
+                            exported = save_error is None
+                        if not exported and not _cancelled():
+                            if any(path.suffix.lower() == ".hwpx" for path in staged.parent.iterdir()):
+                                save_error = f"HWP 대신 HWPX 파일이 생성되었습니다. {output_file.name}"
+                            logger.debug(f"HWP GetTextFile 폴백: {save_error}")
+                            staged = staged.with_name(".get-text-file")
+                            exported = _recover_hwp(staged)
+                    finally:
+                        # SaveAs로 열린 파일의 Windows 잠금을 해제한 뒤 이동·정리한다.
+                        document_close_attempted = True
+                        try:
+                            hwp.Clear(option=1)
+                        except Exception as exc:
+                            logger.warning(f"HWP 임시 문서 닫기 실패: {exc}")
+                    if exported and not _cancelled():
+                        previous = before_artifacts.get(output_file)
+                        if _snapshot_file(output_file) != previous:
+                            raise FileExistsError(f"변환 중 출력 경로가 변경되었습니다. {output_file.name}")
+                        if previous is not None:
+                            staged.replace(output_file)
+                        elif os.name == "nt":
+                            staged.rename(output_file)
+                        else:
+                            os.link(staged, output_file)
+                    else:
+                        exported = False
             else:
                 if _try_saveas():
                     exported = True
                     used_saveas_path = True
 
             if not exported:
-                try:
-                    hwp.Clear(option=1)
-                except Exception:
-                    pass
+                if not document_close_attempted:
+                    try:
+                        hwp.Clear(option=1)
+                    except Exception:
+                        pass
                 if _cancelled():
                     return False, "사용자 취소"
-                _cleanup_failed_artifacts()
+                if format_key != "HWP":
+                    _cleanup_failed_artifacts()
                 return False, save_error or "내보내기 실패"
 
             def _artifact_ok() -> tuple[bool, str | None, list[Path], Any]:
@@ -633,7 +710,8 @@ class HWPConverter:
                         pass
                     if _cancelled():
                         return False, "사용자 취소"
-                    _cleanup_failed_artifacts()
+                    if format_key != "HWP":
+                        _cleanup_failed_artifacts()
                     return False, artifact_error
 
             # PDF: SaveAs 경로도 %PDF 매직 검증. 실패 시 아직 안 쓴 폴백 경로 1회 시도.
@@ -685,7 +763,7 @@ class HWPConverter:
             representative = (
                 output_file if output_file in changed_files else changed_files[0]
             )
-            if format_key in {"HWP", "HWPX"}:
+            if format_key == "HWPX":
                 sig_error = validate_document_signature(representative, format_key)
                 if sig_error is not None:
                     logger.warning(f"문서 시그니처 검증 실패: {sig_error}")
@@ -707,11 +785,12 @@ class HWPConverter:
                     representative_snapshot.mtime_ns / 1_000_000_000
                 )
 
-            try:
-                hwp.Clear(option=1)
-            except Exception as clear_error:
-                # 산출물 검증까지 끝났으므로 문서 닫기 실패로 성공을 뒤집지 않는다.
-                logger.warning(f"변환 성공 후 문서 닫기 실패(무시): {clear_error}")
+            if not document_close_attempted:
+                try:
+                    hwp.Clear(option=1)
+                except Exception as clear_error:
+                    # 산출물 검증까지 끝났으므로 문서 닫기 실패로 성공을 뒤집지 않는다.
+                    logger.warning(f"변환 성공 후 문서 닫기 실패(무시): {clear_error}")
 
             return True, None
 
@@ -721,7 +800,7 @@ class HWPConverter:
                 logger.error(f"한글 COM 연결이 끊겼습니다 ({input_path}): {e}")
             error_msg = _with_document_access_hint(str(e))
             logger.error(f"변환 실패 ({input_path}): {error_msg}")
-            if hwp is not None and not self.connection_lost:
+            if not document_close_attempted and not self.connection_lost:
                 try:
                     hwp.Clear(option=1)
                 except Exception:

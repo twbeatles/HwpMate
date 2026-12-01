@@ -85,7 +85,7 @@ class ConversionTask:
     output_size: int | None = None
     output_mtime: float | None = None
     save_format: str | None = None
-    # saveas_2 | saveas_3 | print_to_pdf_ex | run_to_pdf
+    # saveas_2 | saveas_3 | saveas_3_savesametime | get_text_file_hwp | print_to_pdf_ex | run_to_pdf
     export_method: str | None = None
     progid_used: str | None = None
 

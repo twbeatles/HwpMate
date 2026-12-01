@@ -40,6 +40,17 @@ _SECURITY_DATAS = [
 if _SECURITY_README.is_file():
     _SECURITY_DATAS.append((str(_SECURITY_README), "hwpmate/resources/security"))
 
+_SAVE_HOOK_DIR = _SPEC_DIR / "hwpmate" / "resources" / "save_hook"
+_SAVE_HOOK_FILES = (
+    "HwpSaveHookProfiler.dll",
+    "HwpLegacySave-LICENSE.txt",
+    "dotnet-runtime-LICENSE.txt",
+)
+for _name in _SAVE_HOOK_FILES:
+    if not (_SAVE_HOOK_DIR / _name).is_file():
+        raise SystemExit(f"HWP 저장 유지 모드 빌드 파일 없음: {_SAVE_HOOK_DIR / _name}")
+_SAVE_HOOK_DATAS = [(str(_SAVE_HOOK_DIR / name), "hwpmate/resources/save_hook") for name in _SAVE_HOOK_FILES]
+
 
 # 제외할 불필요한 모듈 목록 (경량화)
 # 주의: ssl / asyncio / concurrent 는 stdlib·Qt·로깅 경로에서 간접 사용될 수 있어 제외하지 않음
@@ -79,7 +90,7 @@ a = Analysis(
     ['hwptopdf-hwpx_v4.py'],
     pathex=[],
     binaries=[],
-    datas=_SECURITY_DATAS,  # 보안 DLL — onefile 에 포함, 런타임에 LOCALAPPDATA 로 복사
+    datas=_SECURITY_DATAS + _SAVE_HOOK_DATAS,  # x86 DLL은 현재 Python과 다른 아키텍처일 수 있다.
     hiddenimports=[
         # 필수 pywin32 모듈
         # 컨트롤러·artifact_policy·보안 세션은 정적 import 경로

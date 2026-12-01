@@ -79,14 +79,28 @@
 
 한컴오피스 업데이트로 기본 저장 형식이 HWPX로 바뀌거나 저장 확인 창이 추가된 환경에서는 아래 항목을 추가로 확인합니다.
 
-- [ ] `HWPX -> HWP` 스모크 실행:
-  `python tools/hwp_com_smoke.py --input <샘플.hwpx> --format HWP --output-dir <출력폴더> --allow-non-admin` → `성공`
-- [ ] 생성된 `.hwp` 파일이 실제 OLE2(`.hwp`, 헤더 `D0 CF 11 E0`)로 저장되었는지 확인 (`PK` ZIP/HWPX 내용으로 저장되면 시그니처 검증에서 실패 처리되어야 함).
+- [ ] `python tools/hwp_com_smoke.py --input <샘플.hwpx> --formats HWP,DOCX,PDF --output-dir <출력폴더>`를 실행한다. HWP의 `is_valid_hwp5`와 `hwp5_reopened`, PDF의 `is_valid_pdf`가 모두 `true`여야 한다.
+- [ ] 별도 출력 폴더에서 `--formats HWP --hwp-get-text-file`로 다시 실행한다. `export_method`가 `get_text_file_hwp`이고 HWP 5 구조 검사와 재개방이 성공하는지 확인한다.
+- [ ] `--password-input <암호문서>`로 암호 HWP와 HWPX를 각각 검증한다. `password_input_rejected`가 `true`이고 같은 세션에서 이어지는 일반 문서 변환이 성공해야 한다.
+- [ ] DOCX·RTF를 별도 폴더에 `--try-savesametime`과 `--no-try-savesametime`으로 변환한다. `savesametime` 사용 시 `compat_dialog_responses`와 호환 창 출현 여부를 확인하고, 양쪽 파일의 본문과 서식을 비교한다.
+- [ ] `--try-message-box-mode`로 확장 비트마스크를 시험할 때는 복구, 변환 계속, 변경 저장 확인창의 응답과 부작용을 기록한다.
+- [ ] 고급 열기 옵션은 `--open-args`로 한 항목씩 바꾸고 변경 추적·구형 글꼴 문서의 PDF와 이미지를 비교한다.
+- [ ] `python tools/hwp_com_export_probe.py --input <샘플.hwp> --output-dir <실험폴더>`로 BMP 및 PDF 후보를 점검한다. `FileSaveAsPdf`는 COM 등록 여부를, `CreatePageImage`는 페이지별 BMP 출력과 크기를 확인한다.
 - [ ] `HWPX -> HWP` 변환 중 새 확인/안내 대화상자에서 멈추지 않는지 확인. 멈추는 경우 창 제목을 기록해 `hwpmate/windows_integration/hwp_dialog_responder.py`의 `COMPAT_DIALOG_TITLES` 보완 대상으로 반영.
 - [ ] `HWP -> HWPX` 변환 결과 `.hwpx`가 실제 ZIP(`PK\x03\x04`) 시그니처로 저장되는지 확인.
 - [ ] 이미지 형식(PNG/JPG/BMP/GIF) 중 1개 이상을 변환하고, 현재 한글 버전에서 생성되는 출력 형태를 기록한다.
 - [ ] HTML 또는 이미지 변환에서 기본 파일 외 보조 산출물이 생기는 경우 결과 JSON의 `created_files`에 기록된다.
 - [ ] 동일 형식 변환(HWP -> HWP 또는 HWPX -> HWPX)은 변환 없이 `건너뜀`으로 표시된다.
+
+## 편집기 HWP 저장 유지 모드
+
+- [ ] `--smoke`가 `hwp_save_hook_bundled: true`를 출력한다. PyInstaller로 만든 실행 파일에서도 같은 결과가 나와야 한다.
+- [ ] 한글 2022 교육기관용 `12.0.0.4645`에서 한글 종료 후 **파일 → 한글 열기 (HWP 저장 유지)**를 선택한다. CLI는 `python hwptopdf-hwpx_v4.py --open-hwp-save-mode <샘플.hwp>`로 실행한다.
+- [ ] 시작 확인 중에는 메뉴가 비활성화되고, 시작 확인이 끝나면 다시 활성화된다. `request-accepted` 상태에서 **적용 대기**, `compiled` 상태에서 **적용 확인**이 표시된다. 이후 실패가 감지되면 경고의 **로그 열기**로 같은 세션의 로그가 열린다.
+- [ ] 파일 개별 선택 모드에서 문서 한 개를 선택해 우클릭하고 **HWP 저장 유지 모드로 열기**를 선택한다. 그 문서가 한글에서 열리며, 선택이 없거나 여러 개를 선택한 경우에는 이 메뉴가 표시되지 않는다.
+- [ ] 스크래치 HWP를 편집하고 `.hwp`로 새로 저장한다. 생성된 파일의 실제 구조가 HWP 5이며 같은 이름의 `.hwpx`가 생성되지 않았는지 확인한다. `%LOCALAPPDATA%/HwpMate/save-hook/session-*.log`에는 동일 PID의 `il-installed`와 `compiled` 기록이 있어야 한다.
+- [ ] 한글이 열린 상태와 지원 목록에 없는 빌드에서 실행을 요청한다. 상태 메시지를 확인하고 새 편집 프로세스가 생성되지 않았는지 확인한다.
+- [ ] HwpMate를 종료한 뒤 별도로 열린 편집기의 문서를 계속 편집할 수 있는지 확인한다.
 
 ## 안전장치
 

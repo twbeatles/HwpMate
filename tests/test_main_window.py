@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QItemSelectionModel
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import QMessageBox
 
 from hwpmate.models import AppConfig
@@ -51,6 +52,93 @@ def create_window(monkeypatch, qapp):
     )
     window = main_window_module.MainWindow()
     return window, saved_configs
+
+
+def test_file_menu_opens_bundled_save_mode(monkeypatch, qapp, qtbot) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hwpmate.ui.main_window_controllers.lifecycle import controller
+
+    startup = Mock(return_value="pending")
+    application = Mock(return_value="waiting")
+    start = Mock(return_value=SimpleNamespace(startup_state=startup, application_state=application))
+    monkeypatch.setattr(controller, "launch_hwp_save_hook", start)
+    window, _ = create_window(monkeypatch, qapp)
+    qtbot.addWidget(window)
+
+    action = next(
+        candidate for candidate in window.findChildren(QAction)
+        if candidate.text() == "한글 열기 (HWP 저장 유지)"
+    )
+    action.trigger()
+    assert not action.isEnabled()
+    window.lifecycle_controller.open_hwp_save_mode()
+    start.assert_called_once_with(None)
+    qtbot.waitUntil(lambda: startup.call_count > 0)
+    assert not action.isEnabled()
+
+    startup.return_value = "ready"
+    qtbot.waitUntil(lambda: "적용 대기" in window.statusBar().currentMessage())
+    assert action.isEnabled()
+
+    application.return_value = "applied"
+    qtbot.waitUntil(lambda: "적용 확인" in window.statusBar().currentMessage())
+
+
+def test_file_menu_reports_failure_after_startup(monkeypatch, qapp, qtbot, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hwpmate.ui.main_window_controllers.lifecycle import controller
+
+    application = Mock(return_value="waiting")
+    log = tmp_path / "session.log"
+    session = SimpleNamespace(startup_state=lambda: "ready", application_state=application, log_path=log)
+    monkeypatch.setattr(controller, "launch_hwp_save_hook", lambda _: session)
+    window, _ = create_window(monkeypatch, qapp)
+    qtbot.addWidget(window)
+    warning = Mock()
+    monkeypatch.setattr(window.lifecycle_controller, "_show_save_hook_warning", warning)
+    window.lifecycle_controller.open_hwp_save_mode()
+    qtbot.waitUntil(lambda: "적용 대기" in window.statusBar().currentMessage())
+
+    application.return_value = "failed"
+    qtbot.waitUntil(lambda: warning.call_count == 1)
+    assert warning.call_args.args[1] == log
+
+
+def test_file_context_menu_opens_only_the_selected_document(monkeypatch, qapp, qtbot, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from hwpmate.ui.main_window_controllers.lifecycle import controller
+
+    window, _ = create_window(monkeypatch, qapp)
+    qtbot.addWidget(window)
+    window.files_radio.setChecked(True)
+    first = tmp_path / "first.hwp"
+    second = tmp_path / "second.hwpx"
+    assert window._append_files_batch([str(first), str(second)]) == 2
+    open_document = Mock()
+    monkeypatch.setattr(window.lifecycle_controller, "open_hwp_save_mode", open_document)
+    menu = Mock()
+    menu.exec.return_value = menu.addAction.return_value
+    monkeypatch.setattr(controller, "QMenu", lambda _: menu)
+
+    table = window.file_table
+    first_item, second_item = table.item(0, 0), table.item(1, 0)
+    assert first_item is not None and second_item is not None
+    table.selectRow(1)
+    table.customContextMenuRequested.emit(table.visualItemRect(first_item).center())
+    open_document.assert_not_called()
+    table.customContextMenuRequested.emit(table.visualItemRect(second_item).center())
+    open_document.assert_called_once_with(second)
+
+    selection = table.selectionModel()
+    assert selection is not None
+    selection.select(table.model().index(0, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    table.customContextMenuRequested.emit(table.visualItemRect(second_item).center())
+    assert open_document.call_count == 1
 
 
 def test_close_event_saves_current_ui_settings(

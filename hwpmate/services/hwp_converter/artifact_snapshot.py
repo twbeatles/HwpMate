@@ -4,12 +4,37 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from struct import error as StructError
+
+import olefile
 
 from ..artifact_policy import iter_candidate_artifact_paths
 
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HWP3_MAGIC = b"HWP Document File"
 ZIP_MAGIC = b"PK\x03\x04"
+
+
+def is_valid_hwp5_file(path: Path) -> bool:
+    """HWP 5 CFB의 루트 FileHeader와 읽을 수 있는 DocInfo를 검사한다."""
+    try:
+        if path.stat().st_size < 512:
+            return False
+        with olefile.OleFileIO(str(path), raise_defects=olefile.DEFECT_INCORRECT) as ole:
+            with ole.openstream("FileHeader") as stream:
+                header = stream.read(257)
+            if len(header) != 256 or header[:32].rstrip(b"\0") != HWP3_MAGIC:
+                return False
+            if header[35] != 5:
+                return False
+            size = ole.get_size("DocInfo")
+            if size <= 0:
+                return False
+            with ole.openstream("DocInfo") as stream:
+                stream.seek(0, 2)
+                return stream.tell() == size
+    except (OSError, TypeError, ValueError, IndexError, OverflowError, RecursionError, StructError):
+        return False
 
 
 def validate_document_signature(path: Path, format_type: str) -> str | None:
@@ -34,6 +59,8 @@ def validate_document_signature(path: Path, format_type: str) -> str | None:
             )
         if not (header.startswith(OLE2_MAGIC) or header.startswith(HWP3_MAGIC)):
             return f"유효한 HWP 문서가 아닙니다 (매직 시그니처 검사 실패): {path.name}"
+        if header.startswith(OLE2_MAGIC) and not is_valid_hwp5_file(path):
+            return f"유효한 HWP 5 문서가 아닙니다 (OLE2/FileHeader/DocInfo 검사 실패): {path.name}"
         return None
 
     if header.startswith(OLE2_MAGIC):

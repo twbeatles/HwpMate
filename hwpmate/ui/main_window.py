@@ -295,6 +295,7 @@ class MainWindow(QMainWindow):
             update_format_cards=self._update_format_cards,
         )
         self.ui = build_main_window_ui(self, self.config, callbacks)
+        self.lifecycle_controller.init_file_context_menu()
 
     def _init_menu_bar(self) -> None:
         self.lifecycle_controller.init_menu_bar()

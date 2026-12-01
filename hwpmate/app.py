@@ -15,6 +15,8 @@ from .logging_config import get_logger
 from .models import ConversionSummary
 from .services.hwp_converter import PYWIN32_AVAILABLE, HWPConverter
 from .services.hwp_print_settings import normalize_pdf_export_mode
+from .services.hwp_save_hook import PROFILER_SHA256, SaveHookError, bundled_profiler, launch_hwp_save_hook
+from .services.hwp_security_module import sha256_file
 from .services.task_planner import TaskPlanner, count_protected_source_renames
 from .services.update_installer import (
     UPDATE_STATUS_APPLIED,
@@ -139,6 +141,14 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         default="",
         help="smoke 결과 JSON을 stdout 외에 추가로 기록할 파일 경로입니다.",
     )
+    parser.add_argument(
+        "--open-hwp-save-mode",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DOCUMENT",
+        help="HWP 저장 유지 모드로 한글 편집기를 엽니다. 문서 경로는 생략할 수 있습니다.",
+    )
     # 헤드리스 CLI 변환 인자
     parser.add_argument(
         "--input",
@@ -232,6 +242,16 @@ def _run_smoke(args: argparse.Namespace) -> int:
     except Exception as exc:
         result["status"] = "error"
         result["error"] = f"cryptography / update 모듈 로드 실패: {exc}"
+        _print_json_line(result, output_path=args.smoke_output)
+        return 1
+
+    try:
+        result["hwp_save_hook_bundled"] = sha256_file(bundled_profiler()) == PROFILER_SHA256
+    except OSError:
+        result["hwp_save_hook_bundled"] = False
+    if not result["hwp_save_hook_bundled"]:
+        result["status"] = "error"
+        result["error"] = "HWP 저장 유지 모듈이 없거나 무결성 검사를 통과하지 못했습니다."
         _print_json_line(result, output_path=args.smoke_output)
         return 1
 
@@ -578,6 +598,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.smoke:
         return _run_smoke(args)
+
+    if args.open_hwp_save_mode is not None:
+        if args.input:
+            return _cli_error("한글 편집기 열기와 일괄 변환을 각각 실행하세요.")
+        try:
+            path = Path(args.open_hwp_save_mode) if args.open_hwp_save_mode else None
+            session = launch_hwp_save_hook(path)
+        except SaveHookError as exc:
+            return _cli_error(str(exc))
+        state = session.startup_state()
+        while state == "pending":
+            time.sleep(0.1)
+            state = session.startup_state()
+        _print_json_line({"status": state, "pid": session.process.pid, "log": str(session.log_path)})
+        return 0 if state == "ready" else 1
 
     if args.input:
         return _run_cli_conversion(args)

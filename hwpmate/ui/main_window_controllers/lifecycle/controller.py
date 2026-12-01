@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QMenu, QMessageBox, QStyle, QSystemTrayIcon
 
 from ....constants import (
@@ -18,6 +20,7 @@ from ....constants import (
 )
 from ....logging_config import get_logger
 from ....models import AppConfig
+from ....services.hwp_save_hook import SaveHookError, launch_hwp_save_hook
 from ..state import MainWindowState
 
 logger = get_logger(__name__)
@@ -39,6 +42,10 @@ class LifecycleController:
         self.add_folder_action: QAction | None = None
         self.remove_selected_action: QAction | None = None
         self.clear_all_action: QAction | None = None
+        self.open_hwp_save_action: QAction | None = None
+        self._commands_enabled = True
+        self._save_hook_starting = False
+        self._save_hook_timer: QTimer | None = None
         self.start_shortcut: QShortcut | None = None
 
     def init_menu_bar(self) -> None:
@@ -57,6 +64,10 @@ class LifecycleController:
         self.add_folder_action.setShortcut("Ctrl+Shift+O")
         self.add_folder_action.triggered.connect(self.window._select_folder)
         file_menu.addAction(self.add_folder_action)
+
+        self.open_hwp_save_action = QAction("한글 열기 (HWP 저장 유지)", self.window)
+        self.open_hwp_save_action.triggered.connect(lambda: self.open_hwp_save_mode())
+        file_menu.addAction(self.open_hwp_save_action)
 
         file_menu.addSeparator()
 
@@ -91,6 +102,98 @@ class LifecycleController:
         about_action.setShortcut("F1")
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
+
+    def init_file_context_menu(self) -> None:
+        table = self.window.file_table
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(self.show_file_context_menu)
+
+    def show_file_context_menu(self, position: QPoint) -> None:
+        table = self.window.file_table
+        clicked = table.itemAt(position)
+        if clicked is None:
+            return
+        row = clicked.row()
+        if {item.row() for item in table.selectedItems()} != {row}:
+            return
+        paths = self.window.file_store.paths
+        if not 0 <= row < len(paths):
+            return
+        document = Path(paths[row])
+        menu = QMenu(table)
+        action = menu.addAction("HWP 저장 유지 모드로 열기")
+        action.setEnabled(self._can_open_hwp_save_mode())
+        if menu.exec(table.viewport().mapToGlobal(position)) == action:
+            self.open_hwp_save_mode(document)
+
+    def _can_open_hwp_save_mode(self) -> bool:
+        return self._commands_enabled and not self._save_hook_starting
+
+    def _set_save_hook_starting(self, starting: bool) -> None:
+        self._save_hook_starting = starting
+        if self.open_hwp_save_action is not None:
+            self.open_hwp_save_action.setEnabled(self._can_open_hwp_save_mode())
+
+    def _show_save_hook_warning(self, message: str, log_path: Path) -> None:
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "HWP 저장 유지", message, parent=self.window)
+        log_button = dialog.addButton("로그 열기", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        if dialog.clickedButton() is log_button and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path))):
+            QMessageBox.warning(self.window, "로그 열기", f"로그를 열 수 없습니다.\n{log_path}")
+
+    def open_hwp_save_mode(self, document: Path | None = None) -> None:
+        if not self._can_open_hwp_save_mode():
+            return
+        if self.state.worker is not None and self.state.worker.isRunning():
+            QMessageBox.information(self.window, "HWP 저장 유지", "변환이 끝난 뒤 한글을 여세요.")
+            return
+        self._set_save_hook_starting(True)
+        status_bar = self.window.statusBar()
+        try:
+            session = launch_hwp_save_hook(document)
+        except SaveHookError as exc:
+            self._set_save_hook_starting(False)
+            QMessageBox.warning(self.window, "HWP 저장 유지", str(exc))
+            return
+
+        status_bar.showMessage("한글을 시작하는 중입니다.")
+        if self._save_hook_timer is not None:
+            self._save_hook_timer.stop()
+            self._save_hook_timer.deleteLater()
+        timer = QTimer(self.window)
+        self._save_hook_timer = timer
+
+        def finish_observation() -> None:
+            timer.stop()
+            timer.deleteLater()
+            self._save_hook_timer = None
+            status_bar.clearMessage()
+
+        def check_save_hook() -> None:
+            if self._save_hook_starting:
+                startup = session.startup_state()
+                if startup == "pending":
+                    return
+                self._set_save_hook_starting(False)
+                if startup != "ready":
+                    finish_observation()
+                    self._show_save_hook_warning("한글 저장 유지 모듈의 시작을 확인하지 못했습니다.", session.log_path)
+                    return
+                status_bar.showMessage("한글 실행 중 · 저장 유지 모듈 적용 대기")
+
+            state = session.application_state()
+            if state == "waiting":
+                return
+            finish_observation()
+            if state == "applied":
+                status_bar.showMessage("저장 유지 모듈 적용 확인", 7000)
+            elif state == "failed":
+                self._show_save_hook_warning("저장 유지 모듈을 적용하지 못했습니다.", session.log_path)
+
+        timer.timeout.connect(check_save_hook)
+        timer.start(350)
 
     def init_status_bar(self) -> None:
         status_bar = self.window.statusBar()
@@ -235,6 +338,8 @@ class LifecycleController:
         QMessageBox.about(self.window, "프로그램 정보", about_text)
 
     def set_command_actions_enabled(self, enabled: bool) -> None:
+        self._commands_enabled = enabled
+        self._set_save_hook_starting(self._save_hook_starting)
         for action in (
             self.add_files_action,
             self.add_folder_action,

@@ -104,7 +104,7 @@ def select_com_launched_pids(
     부모를 확인할 수 없는 후보(부모가 이미 종료)는 allow_unknown 으로 정한다.
     None(기본)이면 후보가 하나뿐일 때만 채택한다(기존 추적 동작 유지).
     DcomLaunch 는 세션 내내 살아 있으므로 부모 불명은 보통 COM 실행이 아니다.
-    프로세스 표를 얻지 못하면 판정할 수 없으므로 후보를 그대로 돌려준다.
+    프로세스 표를 얻지 못하면 allow_unknown=False 일 때 후보를 모두 제외한다.
     """
     pending = set(candidates)
     if not pending:
@@ -112,7 +112,7 @@ def select_com_launched_pids(
     if table is None:
         table = _snapshot_process_table()
     if table is None:
-        return pending, set()
+        return (set(), pending) if allow_unknown is False else (pending, set())
 
     total = len(pending)
     accepted: set[int] = set()

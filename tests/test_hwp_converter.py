@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import base64
+import struct
 from pathlib import Path
 
+import pytest
+
+from hwpmate.constants import HWP_MESSAGE_BOX_MODE, HWP_PROGIDS
 from hwpmate.services.hwp_converter import HWPConverter
+from hwpmate.services.hwp_converter.artifact_snapshot import OLE2_MAGIC, is_valid_hwp5_file
 
 
 class FakeHwp:
@@ -24,16 +30,25 @@ class FakeHwp:
         self.aux_suffix = aux_suffix
         self.save_calls: list[tuple[str, str, str | None]] = []
         self.clear_calls: list[int] = []
+        self.open_options: list[str] = []
+        self.message_box_mode: int | None = None
+        self.encoded_hwp: str | None = None
+        self.get_text_file_calls: list[tuple[str, str]] = []
 
     def RegisterModule(self, module_name: str, module_name_alias: str):
         del module_name, module_name_alias
 
     def SetMessageBoxMode(self, mode: int):
-        del mode
+        self.message_box_mode = mode
 
     def Open(self, path: str, format_name: str, options: str):
-        del path, format_name, options
+        del path, format_name
+        self.open_options.append(options)
         return self.open_result
+
+    def GetTextFile(self, format_name: str, options: str):
+        self.get_text_file_calls.append((format_name, options))
+        return self.encoded_hwp
 
     def SaveAs(self, path: str, format_name: str, options: str | None = None):
         self.save_calls.append((path, format_name, options))
@@ -60,6 +75,42 @@ def build_converter(fake_hwp: FakeHwp) -> HWPConverter:
     converter.hwp = fake_hwp
     converter.is_initialized = True
     return converter
+
+
+def test_initialize_prefers_frame_progid_and_uses_configured_message_box_mode(monkeypatch) -> None:
+    import hwpmate.services.hwp_converter.converter as converter_impl
+
+    fake = FakeHwp()
+    progids: list[str] = []
+
+    class Client:
+        @staticmethod
+        def Dispatch(progid: str) -> FakeHwp:
+            progids.append(progid)
+            return fake
+
+    monkeypatch.setattr(converter_impl, "require_pywin32", lambda: (object(), Client))
+    monkeypatch.setattr(converter_impl, "ensure_hwp_security_module", lambda: (True, "", "module"))
+    monkeypatch.setattr(converter_impl, "_snapshot_hwp_pids", set)
+    monkeypatch.setattr(converter_impl.time, "sleep", lambda _: None)
+
+    assert HWPConverter().initialize(manage_com_apartment=False)
+    assert progids == ["HWPFrame.HwpObject"]
+    assert HWP_PROGIDS[:3] == ["HWPFrame.HwpObject", "HWPFrame.HwpObject.2", "HWPFrame.HwpObject.1"]
+    assert fake.message_box_mode == HWP_MESSAGE_BOX_MODE
+
+
+def test_open_uses_protective_options(tmp_path: Path) -> None:
+    source = tmp_path / "source.hwp"
+    source.write_bytes(b"input")
+    fake = FakeHwp(open_result=False)
+
+    assert not build_converter(fake).convert_file(source, tmp_path / "output.pdf")[0]
+    assert set(fake.open_options[0].split(";")) == {
+        "forceopen:true", "lock:false", "suspendpassword:true", "versionwarning:false",
+        "dsnotverify:true", "noscript:true",
+    }
+    assert fake.clear_calls == [1]
 
 
 def test_kill_owned_processes_skips_pid_not_in_live_hwp_snapshot(monkeypatch) -> None:
@@ -489,7 +540,7 @@ def test_convert_file_removes_new_docx_artifact_when_saveas_fails(
     source.write_text("x", encoding="utf-8")
     output = tmp_path / "a.docx"
     fake = FakeHwp(
-        save_results=[False, False, False, False], write_output_on_failure=True
+        save_results=[False] * 6, write_output_on_failure=True
     )
 
     success, error = build_converter(fake).convert_file(source, output, "DOCX")
@@ -506,7 +557,7 @@ def test_convert_file_preserves_existing_docx_when_failed_export_does_not_change
     source.write_text("x", encoding="utf-8")
     output = tmp_path / "a.docx"
     output.write_bytes(b"existing")
-    fake = FakeHwp(save_results=[False, False], write_output=False)
+    fake = FakeHwp(save_results=[False] * 6, write_output=False)
 
     success, _ = build_converter(fake).convert_file(source, output, "DOCX")
 
@@ -665,11 +716,50 @@ def test_convert_file_skips_compat_responder_without_owned_pids_or_when_disabled
     assert created == []
 
 
-def test_convert_file_hwp_accepts_ole2_signature(tmp_path: Path) -> None:
+def _hwp5_bytes(*, major_version: int = 5, doc_info_size: int = 4) -> bytes:
+    """Minimal CFB with one directory, mini FAT, mini stream, and FAT sector."""
+    free, end, fat_marker = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+    header = bytearray(512)
+    header[:8] = OLE2_MAGIC
+    struct.pack_into("<5H", header, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<9I", header, 40, 0, 1, 0, 0, 4096, 1, 1, end, 0)
+    struct.pack_into("<109I", header, 76, 3, *([free] * 108))
+
+    def entry(name: str, kind: int, *, start: int, size: int, left: int = free, child: int = free) -> bytes:
+        result = bytearray(128)
+        encoded = (name + "\0").encode("utf-16-le")
+        result[:len(encoded)] = encoded
+        struct.pack_into("<HBBIII", result, 64, len(encoded), kind, 1, left, free, child)
+        struct.pack_into("<IQ", result, 116, start, size)
+        return bytes(result)
+
+    directory = (
+        entry("Root Entry", 5, start=2, size=320, child=1)
+        + entry("FileHeader", 2, start=0, size=256, left=2)
+        + entry("DocInfo", 2, start=4 if doc_info_size else end, size=doc_info_size)
+        + bytes(128)
+    )
+    mini_fat = struct.pack("<128I", 1, 2, 3, end, end, *([free] * 123))
+    mini_stream = bytearray(512)
+    mini_stream[:17] = b"HWP Document File"
+    mini_stream[35] = major_version
+    mini_stream[256:260] = b"info"
+    fat = struct.pack("<128I", end, end, end, fat_marker, *([free] * 124))
+    return bytes(header) + directory + mini_fat + bytes(mini_stream) + fat
+
+
+@pytest.mark.parametrize("data", [OLE2_MAGIC + bytes(64), _hwp5_bytes(major_version=4), _hwp5_bytes(doc_info_size=0)])
+def test_hwp5_structure_rejects_invalid_files(tmp_path: Path, data: bytes) -> None:
+    output = tmp_path / "invalid.hwp"
+    output.write_bytes(data)
+    assert not is_valid_hwp5_file(output)
+
+
+def test_convert_file_hwp_accepts_valid_structure(tmp_path: Path) -> None:
     source = tmp_path / "sample.hwpx"
     source.write_bytes(b"PK\x03\x04dummy")
     output = tmp_path / "sample.hwp"
-    ole2_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+    ole2_bytes = _hwp5_bytes()
     fake = FakeHwp(output_content=ole2_bytes)
     converter = build_converter(fake)
 
@@ -678,7 +768,9 @@ def test_convert_file_hwp_accepts_ole2_signature(tmp_path: Path) -> None:
     assert success is True, error
     assert error is None
     assert fake.save_calls[0][1] == "HWP"
-    assert output.is_file()
+    assert output.read_bytes() == ole2_bytes
+    assert fake.get_text_file_calls == []
+    assert fake.clear_calls == [1]
 
 
 def test_convert_file_hwp_rejects_hwpx_zip_masquerading_as_hwp(
@@ -695,6 +787,81 @@ def test_convert_file_hwp_rejects_hwpx_zip_masquerading_as_hwp(
     assert success is False
     assert error is not None and "HWPX/ZIP" in error
     assert not output.exists()
+
+
+@pytest.mark.parametrize("save_result", [True, False])
+def test_hwp_recovers_through_get_text_file_and_removes_staged_hwpx(tmp_path: Path, save_result: bool) -> None:
+    class ForcedHwpx(FakeHwp):
+        def SaveAs(self, path: str, format_name: str, options: str | None = None):
+            staged = Path(path)
+            staged.with_suffix(".hwpx").write_bytes(b"PK\x03\x04forced")
+            staged.with_name(f"{staged.stem} (1).hwpx").write_bytes(b"PK\x03\x04forced")
+            return super().SaveAs(path, format_name, options)
+
+    source = tmp_path / "report.hwpx"
+    source.write_bytes(b"PK\x03\x04source")
+    sibling = tmp_path / "report (1).hwpx"
+    sibling.write_bytes(b"PK\x03\x04existing")
+    output = tmp_path / "report.hwp"
+    output.write_bytes(b"old output")
+    fake = ForcedHwpx(output_content=b"PK\x03\x04bad", save_results=[save_result] * 4)
+    encoded = base64.b64encode(_hwp5_bytes()).decode("ascii")
+    fake.encoded_hwp = f"{encoded[:96]}\r\n{encoded[96:]}\x00\r\n "
+    converter = build_converter(fake)
+
+    assert converter.convert_file(source, output, "HWP") == (True, None)
+    assert converter.last_export_method == "get_text_file_hwp"
+    assert converter.last_created_files == [output]
+    assert output.read_bytes() == _hwp5_bytes()
+    assert fake.get_text_file_calls == [("HWP", "")]
+    assert fake.clear_calls == [1]
+    assert source.read_bytes() == b"PK\x03\x04source"
+    assert sibling.read_bytes() == b"PK\x03\x04existing"
+    assert set(tmp_path.iterdir()) == {source, sibling, output}
+
+
+def test_hwp_failed_recovery_preserves_existing_destination(tmp_path: Path) -> None:
+    source = tmp_path / "source.hwpx"
+    source.write_bytes(b"PK\x03\x04source")
+    output = tmp_path / "existing.hwp"
+    output.write_bytes(b"previous output")
+    fake = FakeHwp(output_content=b"PK\x03\x04bad")
+    fake.encoded_hwp = base64.b64encode(OLE2_MAGIC + bytes(512)).decode("ascii")
+
+    success, error = build_converter(fake).convert_file(source, output, "HWP")
+
+    assert not success and error and "GetTextFile" in error
+    assert output.read_bytes() == b"previous output"
+    assert set(tmp_path.iterdir()) == {source, output}
+
+
+@pytest.mark.parametrize(("auto_continue", "expected_options"), [(True, ["savesametime:true", None, ""]), (False, [None, ""])])
+def test_compat_saveas_fallback_order(tmp_path: Path, auto_continue: bool, expected_options: list[str | None]) -> None:
+    source = tmp_path / "source.hwp"
+    source.write_bytes(b"input")
+    fake = FakeHwp(save_results=[False] * (len(expected_options) - 1) + [True])
+    converter = build_converter(fake)
+    converter.auto_continue_compat_dialogs = auto_continue
+
+    assert converter.convert_file(source, tmp_path / "output.docx", "DOCX") == (True, None)
+    assert [options for _, _, options in fake.save_calls] == expected_options
+    assert converter.last_export_method == "saveas_3"
+
+
+def test_compat_saveas_falls_back_when_first_call_produces_no_file(tmp_path: Path) -> None:
+    class MissingOutput(FakeHwp):
+        def SaveAs(self, path: str, format_name: str, options: str | None = None):
+            self.write_output = options != "savesametime:true"
+            return super().SaveAs(path, format_name, options)
+
+    source = tmp_path / "source.hwp"
+    source.write_bytes(b"input")
+    fake = MissingOutput()
+    converter = build_converter(fake)
+
+    assert converter.convert_file(source, tmp_path / "output.rtf", "RTF") == (True, None)
+    assert [options for _, _, options in fake.save_calls] == ["savesametime:true", None]
+    assert converter.last_export_method == "saveas_2"
 
 
 def test_convert_file_hwpx_accepts_zip_and_rejects_ole2(tmp_path: Path) -> None:

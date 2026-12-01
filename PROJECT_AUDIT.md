@@ -378,3 +378,27 @@ README의 테스트 배지(326 → 390)와 개발자 가이드 수치, `--report
 - `pyright`: 0 errors.
 - 실제 한글 2022 COM(관리자 권한 아님, 스크래치 폴더의 합성 문서): PID 부모 판정, HTML/PNG 산출물 규칙, 크래시 후 재연결, CLI 경로 재순환을 확인했습니다.
 - **확인하지 못한 것:** GUI 화면에서 「제외하고 시작」 버튼 조작(오프스크린 Qt 테스트로만 확인), 실제 업데이트 교체, 한글 2018/2020 등 다른 버전의 부모 프로세스·산출물 규칙, 그림이 들어간 문서의 HTML `PIC*` 산출물.
+
+## 11. 변환 최적화 검증 (2026-12-01)
+
+Windows의 한글 2022 `12.0.0.4645`에서 `HWPFrame.HwpObject` 연결과 PDF·PNG·HTML·DOCX·RTF 변환을 확인했습니다. 설치본의 `Report4.hwp`에서 `savesametime:true`로 만든 DOCX와 RTF는 기존 방식의 결과와 각각 SHA-256이 일치했고, 자동 계속 응답 횟수는 각각 0회였습니다. DOCX의 기존 방식은 응답을 1회 사용했습니다.
+
+공개 암호 HWP와 HWPX에서 `Open`이 `False`를 반환했고 두 경우 모두 같은 COM 세션의 다음 PDF 변환이 성공했습니다. 확장 메시지박스 모드는 확인창 종류별 부작용 검증을 위해 스모크에서만 선택할 수 있습니다. 전자서명 문서와 다른 한글 버전은 추가 실측이 필요합니다. [암호 문서 샘플](https://github.com/edwardkim/rhwp/blob/main/mydocs/manual/agent_knowledge_map.md)
+
+`HWPX → HWP`는 일반 `SaveAs` 및 실제 COM `GetTextFile` 경로 모두 HWP 5 구조 검사와 한글 재개방을 통과했습니다. 폴백 실측에서 `SaveAs` 실패는 테스트 도구가 모사했습니다. CLI에서 기존 HWP와 이름이 충돌하자 번호가 붙은 새 파일을 저장했고 기존 파일의 SHA-256은 유지됐습니다. 임시 출력 폴더가 강제 생성된 HWPX를 격리하므로 출력 후보 검색의 한글 원본 제외 정책을 유지할 수 있습니다. OLE2 구조 검사는 `olefile`로 수행합니다. [olefile API](https://olefile.readthedocs.io/en/latest/olefile.html)
+
+### P2 실측과 채택 기준
+
+- 고급 `Open` 옵션을 사용한 `Report4.hwp`의 PDF 렌더링과 BMP 픽셀은 기준과 일치했습니다. 변경 추적과 HFT 글꼴을 포함한 샘플 비교 후 사용자 설정에 편입할지 결정합니다.
+- COM 연결이 끝난 뒤 `Report4.hwpx`를 PDF로 변환하며 약 10ms 간격으로 소유 PID의 편집 창을 관찰했습니다. Win32 숨김만 사용한 경우(0/61회), 현재 방식(0/60회), `Open` 전 COM 숨김을 추가한 경우(0/60회) 모두 가시 상태가 관측되지 않았습니다. 연결 초기의 창과 보안 모듈 등록 실패 환경은 이 실측 범위 밖입니다.
+- `tools/hwp_com_export_probe.py`에서 `CreatePageImage`와 `SaveAs`의 120 DPI BMP는 `992×1403` 픽셀로 동일했습니다. `FileSaveAsPdf`는 COM에서 생성 가능한 액션으로 확인했습니다. 일반 PDF와 `PrintToPDFEx`는 1쪽의 크기와 렌더링이 일치했습니다. 복수 쪽, 모아찍기, 표·수식 문서의 품질과 처리 시간 비교가 적용 조건입니다. [한컴 오토메이션 이미지 저장 안내](https://forum.developer.hancom.com/t/createpageimage/1861)
+
+### P3 편집기 저장 유지 모드
+
+HwpLegacySave의 x86 프로파일러를 가져와 검증된 빌드 경로만 남기고 PyInstaller 배포에 포함했습니다. Python의 시작 코드가 Hwp.exe와 DLL의 SHA-256을 확인하고, 프로파일러가 대상 모듈의 MVID와 메서드 서명·토큰을 확인합니다. REA로 조사한 설치본에서 `Hwp.HwpFrame.ConvertToHwpxPath`와 두 저장 메서드를 확인했습니다 (`ev_02770a38322b88b0b49cfa62763c3153067e10347f27f0494423fd8e6514b821`).
+
+사용자가 메뉴나 CLI로 시작한 편집 프로세스는 변환기의 PID 소유권과 창 제어 대상에서 제외됩니다. 같은 Windows 세션에 이미 한글이 있으면 시작을 중단합니다. 지원 대상은 한글 2022 교육기관용 `12.0.0.4645` x86의 검증된 바이너리입니다. [HWP 저장 호환 계획](HWPMATE_CONVERSION_OPTIMIZATION_PLAN_2026-12-01.md)
+
+GUI는 시작 확인이 끝날 때까지 중복 실행을 막습니다. CLR이 요청을 접수하면 적용 대기를, 재컴파일이 확인되면 적용 확인을 표시합니다. 적용 실패 안내에서 해당 편집기 로그를 열 수 있고, 변환 목록에서 문서 하나를 선택해 우클릭으로 열 수 있습니다.
+
+설치된 지원 빌드에서 x86 DLL 로드, 대상 토큰 `0x06000244` 확인과 CLR의 `request-accepted` 응답을 확인했습니다. 한국어 파일명을 전달한 원본의 SHA-256은 유지됐고, 두 번째 편집기 실행은 차단됐습니다. 편집기가 열린 상태에서 일반 PDF 변환은 별도 COM PID로 성공했고 COM 종료 후에도 편집기는 실행 중이었습니다. 저장 메뉴를 통한 HWP 5 파일 생성과 `compiled` 상태 확인은 편집기 실측 항목으로 남아 있습니다. [COM 스모크 체크리스트](HWP_COM_SMOKE_TEST_CHECKLIST.md#편집기-hwp-저장-유지-모드)

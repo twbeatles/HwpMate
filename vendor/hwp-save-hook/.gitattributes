@@ -1,0 +1,5 @@
+*.cpp text eol=lf
+*.def text eol=lf
+*.h text eol=lf
+# Preserve the upstream MIDL-generated header's spacing.
+inc/corprof.h whitespace=-blank-at-eol,-blank-at-eof
