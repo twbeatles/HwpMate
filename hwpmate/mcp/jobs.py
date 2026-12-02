@@ -38,6 +38,8 @@ from .schemas import CONFIRMATION_TOKEN
 logger = setup_stderr_logging()
 
 _RETENTION_INTERVAL_SECONDS = 3600
+_LOAD_TRANSIENT_RETRIES = 10
+_LOAD_TRANSIENT_DELAY_SECONDS = 0.05
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
 _PRIVATE_FILE = re.compile(
     r"step-\d+\.(?:json|pids\.json|std(?:out|err)\.log)"
@@ -202,6 +204,19 @@ class JobManager:
             except OSError:
                 pass
 
+    @staticmethod
+    def _read_record_text(path: Path) -> str:
+        """작업 기록 파일을 읽는다. 실행 중 persist 교체와 겹친 일시적 읽기 실패는 재시도한다."""
+        attempts = _LOAD_TRANSIENT_RETRIES
+        while True:
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                attempts -= 1
+                if attempts <= 0:
+                    raise
+                time.sleep(_LOAD_TRANSIENT_DELAY_SECONDS)
+
     def _load_all(self) -> None:
         idem_path = self._job_dir / "idempotency.json"
         if idem_path.is_file():
@@ -219,7 +234,7 @@ class JobManager:
             if path.name == "idempotency.json":
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(self._read_record_text(path))
                 record = JobRecord(
                     **{
                         k: data.get(k, v)

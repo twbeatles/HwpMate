@@ -427,7 +427,7 @@ def test_restart_recovery_marks_interrupted(
     record = _submit_inputs(manager, cfg, [str(src)], out, "z1")
     deadline = time.time() + 10
     while (
-        manager.get(record.job_id).state not in ("running", "queued")
+        manager.get(record.job_id).state != "running"
         and time.time() < deadline
     ):
         time.sleep(0.1)
