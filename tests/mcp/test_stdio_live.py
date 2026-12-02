@@ -85,10 +85,16 @@ def test_live_stdio_tools_and_capabilities(tmp_path: Path) -> None:
                     denied = await call("hwpmate_submit_conversion", submission)
                     assert denied["error"]["code"] == "CONFIRMATION_REQUIRED"
                     submission["confirmation"] = "approve_non_destructive_conversion"
-                    accepted = await call("hwpmate_submit_conversion", submission)
-                    job_id = accepted["job_id"]
-                    repeated = await call("hwpmate_submit_conversion", submission)
-                    assert repeated["job_id"] == job_id
+                    accepted = []
+
+                    async def submit() -> None:
+                        accepted.append(await call("hwpmate_submit_conversion", submission))
+
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(submit)
+                        group.start_soon(submit)
+                    job_id = accepted[0]["job_id"]
+                    assert accepted[1]["job_id"] == job_id
                     while True:
                         status = await call("hwpmate_get_job_status", {"job_id": job_id})
                         if status["state"] not in {"queued", "running"}:
@@ -96,6 +102,7 @@ def test_live_stdio_tools_and_capabilities(tmp_path: Path) -> None:
                         await anyio.sleep(0.05)
                     assert status["state"] == "succeeded"
                     assert (output / "sample.pdf").is_file()
+                    assert len(list(output.glob("*.pdf"))) == 1
                     result = await call("hwpmate_get_job_result", {"job_id": job_id})
                     assert result["total"] == 1
                     validation = await call("hwpmate_validate_artifacts", {"job_id": job_id})

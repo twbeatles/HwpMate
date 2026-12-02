@@ -22,7 +22,11 @@ from ...constants import (
 )
 from ...logging_config import get_logger
 from ...path_utils import com_path_candidates
-from ..artifact_policy import is_html_document
+from ..artifact_policy import (
+    IMAGE_ARTIFACT_FORMATS,
+    is_html_document,
+    uses_auxiliary_artifacts,
+)
 from ..hwp_print_settings import (
     EXPORT_METHOD_SAVEAS_2,
     EXPORT_METHOD_SAVEAS_3,
@@ -43,6 +47,7 @@ from .artifact_snapshot import (
     _snapshot_artifacts,
     _snapshot_file,
     is_valid_hwp5_file,
+    publish_auxiliary_output,
     remove_new_attempt_artifacts,
     validate_document_signature,
 )
@@ -128,6 +133,7 @@ class HWPConverter:
         # PDF 내보내기 전략 (saveas_first | print_to_pdf_ex_first)
         self.pdf_export_mode: str = PDF_EXPORT_SAVEAS_FIRST
         self._overwrite_pdf_output = True
+        self._overwrite_auxiliary_output = True
         # 「호환 문서(배치가 변경될 수 있습니다)」 확인 창 자동 계속 (소유 PID 한정)
         self.auto_continue_compat_dialogs: bool = True
         self.compat_dialog_responses: int = 0
@@ -349,6 +355,9 @@ class HWPConverter:
     def set_pdf_overwrite(self, overwrite: bool) -> None:
         self._overwrite_pdf_output = overwrite
 
+    def set_auxiliary_overwrite(self, overwrite: bool) -> None:
+        self._overwrite_auxiliary_output = overwrite
+
     def convert_file(
         self,
         input_path,
@@ -415,6 +424,7 @@ class HWPConverter:
             # 산출물 검증용 논리 경로 (확장 접두 없는 Path)
             output_file = Path(str(output_path))
             format_key = str(format_type).upper()
+            has_auxiliary = uses_auxiliary_artifacts(format_key)
             self.last_created_files = []
             self.last_output_size = None
             self.last_output_mtime = None
@@ -486,6 +496,8 @@ class HWPConverter:
 
             save_error = None
             before_artifacts = _snapshot_artifacts(output_file, format_type)
+            if format_key in IMAGE_ARTIFACT_FORMATS and before_artifacts and not self._overwrite_auxiliary_output:
+                raise FileExistsError(f"출력 경로에 이미 이미지가 있습니다: {output_file.name}")
 
             def _cleanup_failed_artifacts() -> None:
                 removed, cleanup_warnings = remove_new_attempt_artifacts(
@@ -500,6 +512,8 @@ class HWPConverter:
                     logger.warning(warning)
 
             exported = False
+            published: list[Path] | None = None
+            staged_output: Path | None = None
             pdf_mode = normalize_pdf_export_mode(self.pdf_export_mode)
 
             def _try_print_to_pdf(paths: list[str]) -> bool:
@@ -528,9 +542,12 @@ class HWPConverter:
                         )
                 return False
 
-            def _try_saveas(paths: list[str] = output_save_candidates) -> bool:
-                nonlocal save_error
+            def _try_saveas(
+                paths: list[str] = output_save_candidates, *, isolated_root: Path | None = None
+            ) -> bool:
+                nonlocal save_error, staged_output
                 errors: list[str] = []
+                attempt_number = 0
                 attempts: list[tuple[str, tuple[str, ...]]] = [
                     (EXPORT_METHOD_SAVEAS_2, ()),
                     (EXPORT_METHOD_SAVEAS_3, ("",)),
@@ -544,10 +561,20 @@ class HWPConverter:
                         0, (EXPORT_METHOD_SAVEAS_3_SAVESAMETIME, ("savesametime:true",))
                     )
                 for format_name in save_format_candidates:
-                    for output_str in paths:
+                    for path_index, output_str in enumerate(paths):
                         for method, options in attempts:
                             if _cancelled():
                                 return False
+                            attempt_output = None
+                            if isolated_root is not None:
+                                attempt_dir = isolated_root / str(attempt_number)
+                                attempt_number += 1
+                                attempt_dir.mkdir()
+                                attempt_output = attempt_dir / output_file.name
+                                candidates = com_path_candidates(attempt_output)
+                                if path_index >= len(candidates):
+                                    continue
+                                output_str = candidates[path_index]
                             bypass_compat = method == EXPORT_METHOD_SAVEAS_3_SAVESAMETIME
                             previous = _snapshot_file(output_file) if bypass_compat else None
                             try:
@@ -569,6 +596,7 @@ class HWPConverter:
                                 continue
                             self.last_save_format = format_name
                             self.last_export_method = method
+                            staged_output = attempt_output
                             return True
                 save_error = "; ".join(errors) if errors else "SaveAs 실패"
                 if format_key == "HWP":
@@ -670,6 +698,26 @@ class HWPConverter:
                             os.link(staged, output_file)
                     else:
                         exported = False
+            elif has_auxiliary:
+                with TemporaryDirectory(prefix=COM_STAGING_PREFIX, dir=output_file.parent, ignore_cleanup_errors=True) as temp_dir:
+                    try:
+                        exported = _try_saveas(isolated_root=Path(temp_dir))
+                    except Exception as exc:
+                        self.connection_lost = is_com_disconnect_error(exc)
+                        raise
+                    finally:
+                        document_close_attempted = True
+                        if not self.connection_lost:
+                            try:
+                                hwp.Clear(option=1)
+                            except Exception as exc:
+                                logger.warning("임시 문서 닫기 실패: %s", exc)
+                    if exported and staged_output is not None and not _cancelled():
+                        published = publish_auxiliary_output(
+                            staged_output, output_file, format_key, before_artifacts,
+                            overwrite=self._overwrite_auxiliary_output, canceled=_cancelled,
+                        )
+                    exported = bool(published)
             else:
                 exported = _try_saveas()
 
@@ -681,12 +729,14 @@ class HWPConverter:
                         pass
                 if _cancelled():
                     return False, "사용자 취소"
-                if format_key not in {"HWP", "PDF"}:
+                if format_key not in {"HWP", "PDF"} and not has_auxiliary:
                     _cleanup_failed_artifacts()
                 return False, save_error or "내보내기 실패"
 
             def _artifact_ok() -> tuple[bool, str | None, list[Path], Any]:
-                after = _snapshot_artifacts(output_file, format_type)
+                after = _snapshot_artifacts(output_file, format_type) if published is None else {
+                    path: snapshot for path in published if (snapshot := _snapshot_file(path)) is not None
+                }
                 primary = after.get(output_file)
                 if not after:
                     return (
@@ -702,7 +752,9 @@ class HWPConverter:
                         [],
                         None,
                     )
-                changed = _changed_artifacts(before_artifacts, after)
+                changed = published if published is not None else _changed_artifacts(before_artifacts, after)
+                if any(path not in after or after[path].size <= 0 for path in changed):
+                    return False, f"출력 산출물을 확인할 수 없습니다: {output_file.name}", [], None
                 if format_key == "HTML" and not any(
                     is_html_document(path, output_file) for path in changed
                 ):
@@ -725,7 +777,7 @@ class HWPConverter:
                         pass
                 if _cancelled():
                     return False, "사용자 취소"
-                if format_key not in {"HWP", "PDF"}:
+                if format_key not in {"HWP", "PDF"} and not has_auxiliary:
                     _cleanup_failed_artifacts()
                 return False, artifact_error
 

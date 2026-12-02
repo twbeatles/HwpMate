@@ -1,0 +1,54 @@
+name: HwpMate COM regression
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 18 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  conversion:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.HWPMATE_COM_QA_ENABLED == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        hangul: [hwp-2022, hwp-2024]
+    runs-on: [self-hosted, Windows, X64, "${{ matrix.hangul }}"]
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Convert synthetic documents and verify results
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ('hwpmate-com-' + [guid]::NewGuid())
+          $sample = Join-Path $root '합성 입력'
+          python tools/hwp_com_smoke.py --generate-fixtures $sample
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed' }
+          $source = Join-Path $sample 'sample.hwp'
+          $hwpx = Join-Path $sample 'sample.hwpx'
+          $inputHash = (Get-FileHash -LiteralPath $source).Hash
+          $hwpxHash = (Get-FileHash -LiteralPath $hwpx).Hash
+          $output = Join-Path $root 'outputs'
+          python tools/hwp_com_smoke.py --input $source --formats PDF,DOCX,HWPX,HTML,ODT,TXT,RTF,PNG,JPG,BMP,GIF --output-dir $output
+          if ($LASTEXITCODE -ne 0) { throw 'HWP conversion failed' }
+          python tools/hwp_com_smoke.py --input $hwpx --formats HWP,PDF --output-dir (Join-Path $root 'HWPX outputs')
+          if ($LASTEXITCODE -ne 0) { throw 'HWPX conversion failed' }
+          $printed = Join-Path $root 'print outputs'
+          $report = Join-Path $root 'print-report.json'
+          python hwptopdf-hwpx_v4.py --input $source --format PDF --output $printed --no-backup --timeout 120 --pdf-export-mode print_to_pdf_ex_first --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'Print-first conversion failed' }
+          $printTask = (Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).tasks[0]
+          if ($printTask.export_method -notin @('print_to_pdf_ex', 'run_to_pdf')) { throw 'No PDF printer engine was used' }
+          if (@(Get-ChildItem -LiteralPath (Join-Path $output 'PNG') -Filter '*.png' -File).Count -lt 2) { throw 'Multi-page image export missing' }
+          if ((Get-FileHash -LiteralPath $source).Hash -ne $inputHash -or (Get-FileHash -LiteralPath $hwpx).Hash -ne $hwpxHash) { throw 'A source document was modified' }

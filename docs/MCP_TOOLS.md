@@ -28,7 +28,7 @@ conflicts_renamed, requires_confirmation: true, warnings, preview: [{input, outp
 
 입력: `{plan_id, confirmation: "approve_non_destructive_conversion", idempotency_key}`.
 출력: `{job_id, state}`. 같은 key+계획은 동일 `job_id`를 재반환하고,
-같은 key+다른 계획은 `IDEMPOTENCY_CONFLICT`다.
+같은 key+다른 계획은 `IDEMPOTENCY_CONFLICT`다. 최초 작업 기록을 저장하지 못하면 `JOB_STORAGE_ERROR`를 반환한다. 저장소 복구 뒤 같은 키로 다시 제출할 수 있다.
 
 ## hwpmate_get_job_status (읽기)
 

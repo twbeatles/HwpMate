@@ -77,6 +77,7 @@ def test_timeout_supervisor_uses_private_pid_file_and_reports_timeout(
 
     def spawn(command, **_):
         assert command[-2] == "--timeout=0"
+        assert command[command.index("--checkpoint") + 1] == "progress.jsonl"
         pids_path = Path(command[-1].split("=", 1)[1])
         assert pids_path.parent.exists()
         calls.append(pids_path)
@@ -85,7 +86,7 @@ def test_timeout_supervisor_uses_private_pid_file_and_reports_timeout(
     monkeypatch.setattr(app.subprocess, "Popen", spawn)
     monkeypatch.setattr(runner, "terminate_cli_process_tree", lambda process: calls.append(process))
     monkeypatch.setattr(runner, "cleanup_owned_hwp_processes", lambda path: calls.append(path))
-    assert app.main(["--input", "example.hwp", "--timeout", "2"]) == 124
+    assert app.main(["--input", "example.hwp", "--timeout", "2", "--checkpoint", "progress.jsonl"]) == 124
     assert calls[1:] == [child, calls[0]]
     assert "제한 시간 초과" in capsys.readouterr().err
 
@@ -156,6 +157,7 @@ class ScriptedCliConverter(MockCliConverter):
         ok = self.script.pop(0) if self.script else True
         if ok:
             Path(out_p).write_bytes(b"%PDF-1.4")
+            self.last_created_files = [Path(out_p)]
             return True, None
         return False, "temporary COM failure"
 
@@ -187,6 +189,52 @@ def test_cli_applies_retry_count(
 
     assert ret == 0
     assert ScriptedCliConverter.instances[0].calls == 3
+
+
+def test_cli_checkpoint_resumes_after_interrupt_and_checks_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    input_dir = tmp_path / "inputs"
+    input_dir.mkdir()
+    for name in ("a.hwp", "b.hwp"):
+        (input_dir / name).write_bytes(name.encode())
+    output = tmp_path / "out"
+    checkpoint = tmp_path / "progress.jsonl"
+    report = tmp_path / "report.json"
+    args = _parse_args([
+        "--input", str(input_dir), "--output", str(output), "--no-backup",
+        "--checkpoint", str(checkpoint), "--report", str(report),
+    ])
+    _patch_cli(monkeypatch, script=[])
+    convert = ScriptedCliConverter.convert_file
+
+    def interrupt(engine, in_p, out_p, *pos, **kw):
+        if Path(in_p).stem == "b":
+            raise KeyboardInterrupt
+        return convert(engine, in_p, out_p, *pos, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(ScriptedCliConverter, "convert_file", interrupt)
+        assert _run_cli_conversion(args) == 1
+    assert (output / "a.pdf").is_file()
+    assert not (output / "b.pdf").exists()
+    with checkpoint.open("ab") as stream:
+        stream.write(b'{"incomplete write')
+
+    assert _run_cli_conversion(args) == 0
+    assert ScriptedCliConverter.instances[-1].calls == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["summary"]["success_count"] == 2
+    assert not any("출력 경로 충돌" in warning for warning in data["summary"]["warnings"])
+    assert not (output / "a (1).pdf").exists()
+
+    (output / "a.pdf").write_bytes(b"changed outside HwpMate")
+    assert _run_cli_conversion(args) == 0
+    assert ScriptedCliConverter.instances[-1].calls == 1
+    assert (output / "a (1).pdf").is_file()
+    assert (output / "a.pdf").read_bytes() == b"changed outside HwpMate"
 
 
 def test_cli_creates_backup_by_default(

@@ -47,6 +47,23 @@ def is_html_document(path: Path, output_file: Path) -> bool:
     )
 
 
+def has_complete_pdf_markers(path: Path, *, min_bytes: int = 8) -> bool:
+    """Check the PDF header and final EOF line with bounded reads."""
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if size < min_bytes:
+                return False
+            stream.seek(0)
+            if stream.read(5) != b"%PDF-":
+                return False
+            stream.seek(max(0, size - 8192))
+            tail = stream.read(8192).rstrip(b"\x00\t\n\f\r ")
+        return tail.endswith((b"\n%%EOF", b"\r%%EOF"))
+    except OSError:
+        return False
+
+
 def is_valid_hwpx_file(path: Path) -> bool:
     """Check the package and its declared document sections without extracting files."""
     try:
@@ -153,7 +170,7 @@ def iter_candidate_artifact_paths(
     format_type: str,
     *,
     include_nested: bool = True,
-    nested_limit: int = MAX_AUXILIARY_SCAN_FILES,
+    nested_limit: int | None = MAX_AUXILIARY_SCAN_FILES,
 ) -> list[Path]:
     candidates: dict[str, Path] = {artifact_key(output_file): output_file}
     if not uses_auxiliary_artifacts(format_type):
@@ -172,13 +189,13 @@ def iter_candidate_artifact_paths(
                 candidates[artifact_key(child)] = child
                 continue
             if child.is_dir() and include_nested:
-                if nested_count >= nested_limit:
+                if nested_limit is not None and nested_count >= nested_limit:
                     continue
                 try:
                     for nested in child.rglob("*"):
                         if not nested.is_file() or is_protected_source_path(nested):
                             continue
-                        if nested_count >= nested_limit:
+                        if nested_limit is not None and nested_count >= nested_limit:
                             break
                         candidates[artifact_key(nested)] = nested
                         nested_count += 1

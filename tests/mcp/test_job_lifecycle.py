@@ -59,6 +59,33 @@ def _submit_inputs(
     )
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_submit_storage_failure_does_not_expose_work(tmp_path: Path, monkeypatch, queued: bool) -> None:
+    source = _seed(tmp_path, ["a.hwp"])
+    cfg = _cfg(tmp_path)
+    manager = JobManager(cfg)
+    plan_id = preview_conversion(cfg, input_paths=[str(source)], format_type="PDF", output_dir=str(tmp_path / "out"))["plan_id"]
+    plan = get_plan(plan_id)
+    started: list[str] = []
+    monkeypatch.setattr(manager, "_start_locked", lambda record: started.append(record.job_id))
+    if queued:
+        manager._active = "existing-job"
+    with monkeypatch.context() as forced:
+        def fail_replace(*_args):
+            raise PermissionError("locked job record")
+
+        forced.setattr(Path, "replace", fail_replace)
+        with pytest.raises(McpError) as exc_info:
+            manager.submit(plan, confirmation=CONFIRMATION_TOKEN, idempotency_key="retry")
+    assert exc_info.value.code == "JOB_STORAGE_ERROR"
+    assert not manager._records and not manager._queue and not started
+    assert not list((tmp_path / "jobs").glob("*.tmp"))
+    result = manager.submit(plan, confirmation=CONFIRMATION_TOKEN, idempotency_key="retry")
+    repeat = manager.submit(plan, confirmation=CONFIRMATION_TOKEN, idempotency_key="retry")
+    assert result.job_id == repeat.job_id
+    assert (manager._queue if queued else started) == [result.job_id]
+
+
 def test_submit_status_result_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -296,13 +323,13 @@ def test_queue_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert done.state in TERMINAL_STATES
 
 
-def test_retention_cleanup(tmp_path: Path) -> None:
+def test_retention_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from hwpmate.mcp.jobs import JobRecord
 
     cfg = _cfg(tmp_path, job_retention_days=30)
     manager = JobManager(cfg)
     old = JobRecord(
-        job_id="oldjob1234567890",
+        job_id="a" * 32,
         format="PDF",
         output_dir=str(tmp_path / "out"),
         state="succeeded",
@@ -311,6 +338,14 @@ def test_retention_cleanup(tmp_path: Path) -> None:
     )
     manager._records[old.job_id] = old
     manager._persist(old)
+    private = tmp_path / "jobs" / old.job_id
+    private.mkdir()
+    (private / "step-000.json").write_text("{}", encoding="utf-8")
+    (private / "step-000.stdout.log").write_text("log", encoding="utf-8")
+    output = tmp_path / "out"
+    output.mkdir()
+    published = output / "converted.pdf"
+    published.write_bytes(b"user output")
     stale_tmp = tmp_path / "jobs" / "leftover.tmp"
     stale_tmp.write_bytes(b"x")
     fresh = JobRecord(
@@ -323,7 +358,31 @@ def test_retention_cleanup(tmp_path: Path) -> None:
     )
     manager._records[fresh.job_id] = fresh
     manager._persist(fresh)
-    reloaded = JobManager(cfg)
+    running = JobRecord(job_id="b" * 32, state="running", created_at=old.created_at)
+    manager._persist(running)
+    running_dir = tmp_path / "jobs" / running.job_id
+    running_dir.mkdir()
+    (running_dir / "step-000.json").write_text("{}", encoding="utf-8")
+
+    with monkeypatch.context() as failure:
+        original_unlink = Path.unlink
+
+        def unlink(path, **kwargs):
+            if path.parent == private:
+                raise PermissionError("file in use")
+            return original_unlink(path, **kwargs)
+
+        failure.setattr(Path, "unlink", unlink)
+        reloaded = JobManager(cfg)
+    assert reloaded.get(old.job_id).state == "succeeded"
+    assert private.exists()
+    assert running_dir.exists()
+    assert reloaded.get(running.job_id).state == "interrupted"
+    reloaded._active = running.job_id
+    reloaded._cleanup_retention()
+    assert not private.exists()
+    assert running_dir.exists()
+    assert published.read_bytes() == b"user output"
     with pytest.raises(McpError) as excinfo:
         reloaded.get(old.job_id)
     assert excinfo.value.code == "JOB_NOT_FOUND"

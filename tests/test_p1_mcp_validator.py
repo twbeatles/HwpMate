@@ -46,9 +46,15 @@ def _validate(
 
 
 def test_validate_accepts_real_pdf_signature(tmp_path: Path) -> None:
-    result = _validate(tmp_path, "PDF", b"%PDF-1.4\n1 0 obj\n")
+    result = _validate(tmp_path, "PDF", b"%PDF-1.4\n1 0 obj\n%%EOF\n")
     assert result["all_verified"] is True
     assert result["checked"] == 1 and result["verified"] == 1
+
+
+def test_validate_rejects_truncated_pdf_with_valid_header(tmp_path: Path) -> None:
+    result = _validate(tmp_path, "PDF", b"%PDF-1.4\n1 0 obj\n")
+    assert result["all_verified"] is False
+    assert "%%EOF" in result["invalid"][0]["reasons"][0]
 
 
 def test_validate_accepts_docx_zip_signature(tmp_path: Path) -> None:

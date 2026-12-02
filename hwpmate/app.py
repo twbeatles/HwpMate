@@ -218,6 +218,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     # MCP 등 상위 실행기용: 이 CLI가 띄운 한글 PID 기록 (강제 종료된 CLI의 고아 정리용)
     parser.add_argument("--owned-pids-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--checkpoint", default="", metavar="FILE.jsonl",
+        help="성공한 작업을 파일별로 기록하고 같은 명령을 다시 실행할 때 검증 후 재사용합니다.",
+    )
 
     # 자동 업데이트 내부 헬퍼 인자
     parser.add_argument("--apply-update", action="store_true", help=argparse.SUPPRESS)
@@ -283,13 +287,15 @@ def _wait_for_parent(parent_pid: int, timeout: float = 30.0) -> None:
         raise TimeoutError("업데이트 적용 전 부모 프로세스가 종료되지 않았습니다.")
 
 
-def _relaunch(target: Path) -> None:
+def _relaunch(target: Path) -> bool:
     try:
         import subprocess
 
         subprocess.Popen([str(target.resolve())], env=clean_bootloader_env())
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.error("업데이트 후 앱을 다시 실행하지 못했습니다: %s", exc)
+        return False
+    return True
 
 
 def _run_apply_update(args: argparse.Namespace) -> int:
@@ -299,6 +305,7 @@ def _run_apply_update(args: argparse.Namespace) -> int:
         "backup": str(Path(args.update_backup).resolve()),
         "completed_at": time.time(),
     }
+    status = UPDATE_STATUS_APPLIED
     try:
         _wait_for_parent(args.update_parent_pid)
         # onefile 부트로더가 exe 이미지를 놓을 때까지 대기 (교체 자체도 재시도한다)
@@ -312,20 +319,18 @@ def _run_apply_update(args: argparse.Namespace) -> int:
         )
     except Exception as exc:
         status = update_status_for_exception(exc)
-        write_update_result(
-            args.update_result_file,
-            {**base_result, "status": status, "error": str(exc)},
-        )
-        if status == UPDATE_STATUS_ROLLED_BACK:
-            # 이전 버전으로 복구됐으므로 사용자가 앱이 사라졌다고 느끼지 않게 다시 실행한다.
-            _relaunch(target)
-        return 1
+        base_result["error"] = str(exc)
+        logger.warning("업데이트 적용 결과 %s: %s", status, exc)
 
-    write_update_result(
-        args.update_result_file, {**base_result, "status": UPDATE_STATUS_APPLIED}
-    )
-    _relaunch(target)
-    return 0
+    try:
+        write_update_result(args.update_result_file, {**base_result, "status": status})
+    except OSError as exc:
+        logger.error("업데이트 결과 기록 실패 (%s): %s", status, exc)
+
+    if status in {UPDATE_STATUS_APPLIED, UPDATE_STATUS_ROLLED_BACK}:
+        if not _relaunch(target):
+            return 1
+    return 0 if status == UPDATE_STATUS_APPLIED else 1
 
 
 def _cli_error(message: str) -> int:
@@ -378,6 +383,8 @@ def _write_owned_pids(path_text: str, pids: set[int]) -> None:
 def _run_cli_conversion(args: argparse.Namespace) -> int:
     """헤드리스 CLI 일괄 변환 실행 (GUI 워커와 같은 작업 실행기 사용)."""
     from .constants import CONVERTER_RECYCLE_BATCH_COUNT, MAX_RETRY_COUNT
+    from .services.artifact_policy import artifact_key
+    from .services.cli_checkpoint import CliCheckpoint, file_revision
     from .workers.conversion_worker.summary import collect_converter_warnings
     from .workers.conversion_worker.task_runner import (
         EngineUnavailableError,
@@ -436,9 +443,13 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _cli_error(str(exc))
 
-    renamed = planner.resolve_output_conflicts(
-        plan.tasks, overwrite=args.overwrite, format_type=format_type
-    )
+    checkpoint_path = getattr(args, "checkpoint", "")
+    # Checkpoint reuse must see the requested destinations before any rename.
+    renamed = 0
+    if not checkpoint_path:
+        renamed = planner.resolve_output_conflicts(
+            plan.tasks, overwrite=args.overwrite, format_type=format_type
+        )
     if renamed:
         plan.warnings.append(
             f"출력 경로 충돌 {renamed}개는 자동으로 새 이름으로 저장됩니다."
@@ -471,7 +482,7 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
         _save_cli_report(args.report, summary)
         return 0
 
-    if not PYWIN32_AVAILABLE:
+    if not PYWIN32_AVAILABLE and not checkpoint_path:
         return _cli_error(
             "pywin32 라이브러리가 필요합니다. pip install pywin32 후 다시 실행하세요."
         )
@@ -486,7 +497,36 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
     converter = HWPConverter()
     options = TaskRunOptions.from_plan(plan)
     runtime_warnings: list[str] = []
+    checkpoint_error = False
     try:
+        checkpoint = None
+        used_output_path_keys: set[str] = set()
+        if checkpoint_path:
+            try:
+                checkpoint = CliCheckpoint(
+                    Path(checkpoint_path),
+                    export_options=(
+                        VERSION, format_type, options.pdf_export_mode,
+                        str(options.overwrite), str(args.no_auto_continue),
+                    ),
+                )
+            except (OSError, ValueError) as exc:
+                return _cli_error(f"체크포인트를 열 수 없습니다: {exc}")
+            for task in tasks:
+                if checkpoint.restore(task):
+                    used_output_path_keys.add(artifact_key(task.output_file))
+                    print(f"✅ 이전 결과 확인: {task.input_file.name}")
+            if all(task.status == "성공" for task in tasks):
+                _save_cli_report(args.report, ConversionSummary(
+                    format_type=format_type,
+                    tasks=[task.snapshot() for task in tasks + plan.skipped_tasks],
+                    warnings=summary_warnings,
+                    elapsed_seconds=time.perf_counter() - started,
+                ))
+                return 0
+
+        if not PYWIN32_AVAILABLE:
+            return _cli_error("pywin32 라이브러리가 필요합니다. pip install pywin32 후 다시 실행하세요.")
         try:
             converter.auto_continue_compat_dialogs = not args.no_auto_continue
             converter.initialize(manage_com_apartment=True)
@@ -498,12 +538,20 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
         except Exception as exc:
             return _cli_error(f"한글 COM 초기화 실패: {exc}")
 
-        used_output_path_keys: set[str] = set()
         total = len(tasks)
+        converted_count = 0
         try:
             for idx, task in enumerate(tasks):
+                if task.status == "성공":
+                    continue
                 prefix = f"[{idx + 1}/{total}]"
                 print(f"{prefix} 🔄 {task.input_file.name} ➔ {task.output_file.name} ...", end=" ", flush=True)
+                revision = None
+                if checkpoint is not None:
+                    try:
+                        revision = file_revision(task.input_file)
+                    except OSError as exc:
+                        runtime_warnings.append(f"체크포인트 입력 확인 실패: {exc}")
                 try:
                     runtime_warnings.extend(
                         execute_task(
@@ -530,11 +578,22 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
                     print(f"[오류] {message}", file=sys.stderr)
                     break
                 if task.status == "성공":
+                    if checkpoint is not None:
+                        try:
+                            if revision is None:
+                                raise ValueError("변환 전 입력을 확인하지 못했습니다.")
+                            checkpoint.append_success(task, revision=revision)
+                        except (OSError, ValueError) as exc:
+                            checkpoint_error = True
+                            message = f"체크포인트 기록 실패: {task.input_file.name} ({exc})"
+                            runtime_warnings.append(message)
+                            print(f"[경고] {message}", file=sys.stderr)
                     print("✅ 성공")
                 else:
                     print(f"❌ {task.status}: {task.detail}")
 
-                if (idx + 1) % CONVERTER_RECYCLE_BATCH_COUNT == 0 and (idx + 1) < total:
+                converted_count += 1
+                if converted_count % CONVERTER_RECYCLE_BATCH_COUNT == 0 and (idx + 1) < total:
                     recycle_error = recycle_converter(converter, options)
                     _write_owned_pids(
                         args.owned_pids_file,
@@ -580,7 +639,7 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
     for warning in runtime_warnings:
         print(f"⚠️ {warning}")
     _save_cli_report(args.report, summary)
-    return 0 if summary.failed_count == 0 and summary.canceled_count == 0 else 1
+    return 0 if not checkpoint_error and summary.failed_count == 0 and summary.canceled_count == 0 else 1
 
 
 def _run_timed_cli(args: argparse.Namespace, argv: list[str]) -> int:

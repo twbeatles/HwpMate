@@ -204,3 +204,38 @@ def test_relaunch_uses_clean_bootloader_env(
     assert isinstance(env, dict)
     assert "_MEIPASS2" not in env
     assert "_PYI_TEST" not in env
+
+
+@pytest.mark.parametrize("status, expected_exit", [("applied", 0), ("rolled_back", 1), ("failed", 1)])
+def test_app_apply_update_relaunch_is_independent_of_result_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, expected_exit: int
+) -> None:
+    import hwpmate.app as app_module
+    from hwpmate.services.update_installer import UpdateApplyError
+
+    def apply(**_kwargs):
+        if status != "applied":
+            raise UpdateApplyError("injected swap failure", status=status)
+
+    def write(*_args):
+        raise PermissionError("could not write result")
+
+    target = tmp_path / "app.exe"
+    relaunched: list[Path] = []
+
+    def relaunch(path: Path) -> bool:
+        relaunched.append(path)
+        return True
+
+    args = app_module._parse_args([
+        "--apply-update", "--update-target", str(target),
+        "--update-staged", str(tmp_path / "staged.exe"),
+        "--update-backup", str(tmp_path / "app.bak"),
+        "--update-result-file", str(tmp_path / "result.json"),
+    ])
+    monkeypatch.setattr(app_module, "wait_for_file_writable", lambda _path: True)
+    monkeypatch.setattr(app_module, "apply_staged_update", apply)
+    monkeypatch.setattr(app_module, "write_update_result", write)
+    monkeypatch.setattr(app_module, "_relaunch", relaunch)
+    assert app_module._run_apply_update(args) == expected_exit
+    assert relaunched == ([] if status == "failed" else [target])

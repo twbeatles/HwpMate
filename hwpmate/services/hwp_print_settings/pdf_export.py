@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from ...logging_config import get_logger
+from ..artifact_policy import has_complete_pdf_markers
 from .constants import (
     EXPORT_METHOD_PRINT_TO_PDF_EX,
     EXPORT_METHOD_RUN_TO_PDF,
     MIN_PDF_BYTES,
-    PDF_MAGIC,
     PDF_PRINTER_NAME_CANDIDATES,
     PRINT_METHOD_NORMAL,
     CancelCheck,
@@ -29,18 +29,7 @@ PRINT_OUTPUT_POLL_SECONDS = 0.2
 
 
 def is_valid_pdf_file(path: Path, *, min_bytes: int = MIN_PDF_BYTES) -> bool:
-    """PDF 매직 바이트와 최소 크기를 검사한다."""
-    try:
-        if not path.is_file():
-            return False
-        size = path.stat().st_size
-        if size < min_bytes:
-            return False
-        with path.open("rb") as f:
-            header = f.read(len(PDF_MAGIC))
-        return header == PDF_MAGIC
-    except OSError:
-        return False
+    return has_complete_pdf_markers(path, min_bytes=min_bytes)
 
 
 def remove_incomplete_output(

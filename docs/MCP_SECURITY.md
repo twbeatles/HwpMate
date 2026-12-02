@@ -48,7 +48,7 @@
 - 기본 MCP 응답에는 문서 본문을 포함하지 않는다(경로·건수·오류·경고만 반환).
 - job 기록·로그·보고서는 `%LOCALAPPDATA%\HwpMate\mcp\jobs\`에 보관되며,
   파일명에 민감 정보가 포함될 수 있어 접근 권한을 제한한다.
-  종료된 기록은 `job_retention_days`(기본 7일) 후 정리된다.
+  보존 기간(`job_retention_days`, 기본 7일)을 넘긴 종료 기록과 작업별 내부 보고서·로그·PID 파일은 서버 시작과 제출 시 주기적으로 정리한다. 정리 실패는 다음 주기에 재시도한다. 사용자 출력과 원본은 정리 대상에서 제외한다.
 
 ## 오류 코드
 
@@ -65,6 +65,7 @@
 | `CONFIRMATION_REQUIRED` | 명시적 승인 없음 |
 | `BUSY_EXTERNAL_INSTANCE` | GUI/다른 CLI 실행 중 (일부 성공 후 발생 시 `partially_failed`) |
 | `JOB_QUEUE_FULL` / `JOB_NOT_FOUND` / `JOB_NOT_DONE` | 큐·조회 상태 |
+| `JOB_STORAGE_ERROR` | 제출 기록 저장 실패. 저장소를 복구한 뒤 같은 멱등 키로 다시 제출 가능 |
 | `IDEMPOTENCY_CONFLICT` | 같은 key로 다른 계획 제출 |
 | `REPORT_MISSING` | CLI 보고서 미생성·손상 (성공으로 보정 금지) |
 | `OUTPUT_VALIDATION_FAILED` | 산출물 검증 불통과 |

@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import filecmp
+import json
+import os
+import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from struct import error as StructError
+from tempfile import mkdtemp
 
 import olefile
 
-from ..artifact_policy import is_valid_hwpx_file, iter_candidate_artifact_paths
+from ...logging_config import get_logger
+from ..artifact_policy import (
+    MAX_AUXILIARY_SCAN_FILES,
+    is_artifact_candidate,
+    is_html_document,
+    is_valid_hwpx_file,
+    iter_candidate_artifact_paths,
+)
+
+logger = get_logger(__name__)
 
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HWP3_MAGIC = b"HWP Document File"
@@ -100,10 +115,10 @@ def _iter_candidate_artifact_files(output_file: Path, format_type: str) -> list[
 
 
 def _snapshot_artifacts(
-    output_file: Path, format_type: str
+    output_file: Path, format_type: str, *, nested_limit: int | None = MAX_AUXILIARY_SCAN_FILES
 ) -> dict[Path, _FileSnapshot]:
     snapshots: dict[Path, _FileSnapshot] = {}
-    for path in _iter_candidate_artifact_files(output_file, format_type):
+    for path in iter_candidate_artifact_paths(output_file, format_type, nested_limit=nested_limit):
         snapshot = _snapshot_file(path)
         if snapshot is not None:
             snapshots[path] = snapshot
@@ -121,6 +136,165 @@ def _changed_artifacts(
         if before.get(path) != snapshot:
             changed.append(path)
     return sorted(changed, key=lambda p: str(p).lower())
+
+
+def publish_auxiliary_output(
+    staged_output: Path,
+    output_file: Path,
+    format_type: str,
+    before: dict[Path, _FileSnapshot],
+    *,
+    overwrite: bool,
+    canceled: Callable[[], bool],
+) -> list[Path]:
+    staged = _snapshot_artifacts(staged_output, format_type, nested_limit=None)
+    if format_type == "HTML" and not any(is_html_document(path, staged_output) for path in staged):
+        raise ValueError(f"HTML 본문이 생성되거나 갱신되지 않았습니다: {output_file.name}")
+    if not staged or any(snapshot.size <= 0 for snapshot in staged.values()):
+        raise ValueError(f"유효한 산출물이 생성되지 않았습니다: {output_file.name}")
+
+    previous = before
+    reused: list[Path] = []
+    sources = sorted(staged)
+    if format_type == "HTML":
+        previous = {}
+        sources = []
+        for source in sorted(staged):
+            target = output_file.parent / source.relative_to(staged_output.parent)
+            if target not in before:
+                sources.append(source)
+                continue
+            shared = target.parent == output_file.parent and not is_artifact_candidate(
+                target, output_file, format_type, for_conflict=True
+            )
+            if shared:
+                if (
+                    target.resolve() == target.absolute()
+                    and _snapshot_file(target) == before[target]
+                    and filecmp.cmp(source, target, shallow=False)
+                ):
+                    reused.append(target)
+                    continue
+                raise FileExistsError(f"HTML 공유 리소스가 기존 파일과 충돌합니다: {target.name}")
+            if not overwrite:
+                raise FileExistsError(f"HTML 출력 경로에 이미 파일이 있습니다: {target.name}")
+            previous[target] = before[target]
+            sources.append(source)
+    elif _snapshot_artifacts(output_file, format_type) != before:
+        raise FileExistsError(f"변환 중 이미지 출력 경로가 변경되었습니다: {output_file.name}")
+
+    if canceled():
+        return []
+    published = publish_artifacts(
+        staged_output.parent, output_file.parent, sources, previous, canceled=canceled
+    )
+    return published + reused
+
+
+def publish_artifacts(
+    staged_root: Path,
+    output_root: Path,
+    staged: list[Path],
+    previous: dict[Path, _FileSnapshot],
+    *,
+    canceled: Callable[[], bool],
+) -> list[Path]:
+    """Publish validated files and restore displaced outputs on a failed move."""
+    backup = Path(mkdtemp(prefix=".hwpmate-output-backup-", dir=output_root))
+    recovery_map = backup / "restore.json"
+    displaced: dict[Path, Path] = {}
+    published: dict[Path, _FileSnapshot | None] = {}
+    created_dirs: list[Path] = []
+    try:
+        targets = {source: output_root / source.relative_to(staged_root) for source in staged}
+        for target in dict.fromkeys((*previous, *targets.values())):
+            for candidate in (target, *target.parents):
+                if candidate == output_root:
+                    break
+                try:
+                    info = candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                attributes = getattr(info, "st_file_attributes", 0)
+                if stat.S_ISLNK(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"출력의 연결 경로를 교체할 수 없습니다: {candidate}")
+        backup_paths = {target: backup / str(index) for index, target in enumerate(previous)}
+        if backup_paths:
+            with recovery_map.open("w", encoding="utf-8") as stream:
+                json.dump(
+                    {saved.name: str(target.absolute()) for target, saved in backup_paths.items()},
+                    stream,
+                    ensure_ascii=False,
+                )
+                stream.flush()
+                os.fsync(stream.fileno())
+        for target, snapshot in previous.items():
+            if canceled():
+                raise InterruptedError("사용자 취소")
+            if _snapshot_file(target) != snapshot:
+                raise FileExistsError(f"변환 중 출력 경로가 변경되었습니다: {target}")
+            saved = backup_paths[target]
+            target.replace(saved)
+            displaced[target] = saved
+
+        for source, target in targets.items():
+            if canceled():
+                raise InterruptedError("사용자 취소")
+            missing_dirs: list[Path] = []
+            for parent in target.parents:
+                if parent == output_root or parent.exists():
+                    break
+                missing_dirs.append(parent)
+            for parent in reversed(missing_dirs):
+                parent.mkdir()
+                created_dirs.append(parent)
+            if os.name == "nt":
+                source.rename(target)
+            else:
+                os.link(source, target)
+            published[target] = _snapshot_file(target)
+    except (OSError, KeyboardInterrupt) as exc:
+        recovery_errors: list[str] = []
+        for target in reversed(published):
+            try:
+                if target.exists() and _snapshot_file(target) != published[target]:
+                    raise FileExistsError(f"복구 중 출력이 변경되었습니다: {target}")
+                target.unlink(missing_ok=True)
+            except OSError as error:
+                recovery_errors.append(str(error))
+        for target, saved in reversed(displaced.items()):
+            try:
+                if os.name == "nt":
+                    saved.rename(target)
+                else:
+                    os.link(saved, target)
+                    saved.unlink()
+            except OSError as error:
+                recovery_errors.append(str(error))
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        if recovery_errors:
+            raise OSError(
+                f"출력 복구가 일부 실패했습니다. 백업 위치 {backup} ({' / '.join(recovery_errors)})"
+            ) from exc
+        try:
+            recovery_map.unlink(missing_ok=True)
+            backup.rmdir()
+        except OSError as error:
+            logger.warning("출력 복구 후 임시 폴더 정리 실패: %s", error)
+        raise
+
+    try:
+        for saved in displaced.values():
+            saved.unlink()
+        recovery_map.unlink(missing_ok=True)
+        backup.rmdir()
+    except OSError as exc:
+        logger.warning("변환 완료 후 이전 출력 임시 백업 정리 실패: %s", exc)
+    return list(published)
 
 
 def remove_new_attempt_artifacts(

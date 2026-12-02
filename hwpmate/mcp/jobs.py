@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
+import stat
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -34,6 +36,13 @@ from .runner import (
 from .schemas import CONFIRMATION_TOKEN
 
 logger = setup_stderr_logging()
+
+_RETENTION_INTERVAL_SECONDS = 3600
+_JOB_ID = re.compile(r"[0-9a-f]{32}")
+_PRIVATE_FILE = re.compile(
+    r"step-\d+\.(?:json|pids\.json|std(?:out|err)\.log)"
+    r"|\.step-\d+\.(?:pids\.)?json\.[a-z0-9_]+\.tmp"
+)
 
 TERMINAL_STATES = frozenset(
     {
@@ -145,6 +154,7 @@ class JobManager:
         self._queue: list[str] = []
         self._records: dict[str, JobRecord] = {}
         self._idem: dict[str, str] = {}
+        self._next_retention_check = 0.0
         self._load_all()
         self._cleanup_retention()
         self._recover_interrupted()
@@ -156,11 +166,18 @@ class JobManager:
     def _persist(self, record: JobRecord) -> None:
         with self._lock:
             tmp = self._record_path(record.job_id).with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(asdict(record), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self._record_path(record.job_id))
+            try:
+                tmp.write_text(
+                    json.dumps(asdict(record), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                tmp.replace(self._record_path(record.job_id))
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             if record.idempotency_key:
                 key = f"{record.idempotency_key}\x00{record.plan_hash}"
                 if self._idem.get(key) != record.job_id:
@@ -226,7 +243,32 @@ class JobManager:
             with self._lock:
                 self._write_idempotency()
 
+    def _remove_private_files(self, directory: Path) -> None:
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return
+        if (
+            not _JOB_ID.fullmatch(directory.name)
+            or not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError(f"정리할 작업 폴더를 확인할 수 없습니다: {directory}")
+        entries = list(directory.iterdir())
+        for entry in entries:
+            info = entry.lstat()
+            if (
+                not _PRIVATE_FILE.fullmatch(entry.name)
+                or not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise OSError(f"알 수 없는 작업 내부 파일: {entry}")
+        for entry in entries:
+            entry.unlink(missing_ok=True)
+        directory.rmdir()
+
     def _cleanup_retention(self) -> None:
+        self._next_retention_check = time.monotonic() + _RETENTION_INTERVAL_SECONDS
         days = self._cfg.job_retention_days
         if days <= 0:
             return
@@ -238,7 +280,7 @@ class JobManager:
             except OSError:
                 pass
         for job_id, record in list(self._records.items()):
-            if record.state not in TERMINAL_STATES:
+            if job_id == self._active or record.state not in TERMINAL_STATES:
                 continue
             stamp = record.finished_at or record.created_at
             try:
@@ -251,8 +293,10 @@ class JobManager:
             if not age_ok:
                 continue
             try:
+                self._remove_private_files(self._job_dir / job_id)
                 self._record_path(job_id).unlink()
-            except OSError:
+            except OSError as exc:
+                logger.warning("만료 작업 정리를 다음에 다시 시도합니다: %s", exc)
                 continue
             del self._records[job_id]
             removed += 1
@@ -265,6 +309,23 @@ class JobManager:
                 }
                 self._write_idempotency()
             logger.info("보존 기간 만료 job 기록 %d건을 정리했습니다.", removed)
+
+        # 이전 버전이 작업 JSON만 정리하고 남긴 내부 파일도 보존 기간을 적용한다.
+        try:
+            directories = list(self._job_dir.iterdir())
+        except OSError as exc:
+            logger.warning("이전 작업 폴더 목록을 확인하지 못했습니다: %s", exc)
+            return
+        for directory in directories:
+            if not _JOB_ID.fullmatch(directory.name) or directory.name in self._records:
+                continue
+            if self._record_path(directory.name).exists():
+                continue
+            try:
+                if directory.lstat().st_mtime < cutoff:
+                    self._remove_private_files(directory)
+            except OSError as exc:
+                logger.warning("만료 작업 폴더를 정리하지 못했습니다: %s", exc)
 
     def _recover_interrupted(self) -> None:
         changed = False
@@ -295,6 +356,8 @@ class JobManager:
             raise McpError("CONFIRMATION_REQUIRED", "idempotency_key가 필요합니다.")
         digest = plan_hash(plan)
         with self._lock:
+            if time.monotonic() >= self._next_retention_check:
+                self._cleanup_retention()
             existing_id = self._idem.get(f"{key}\x00{digest}")
             if existing_id and existing_id in self._records:
                 return self._records[existing_id]
@@ -321,13 +384,16 @@ class JobManager:
                 state="queued",
                 created_at=_utcnow_iso(),
             )
+            try:
+                self._persist(record)
+            except OSError as exc:
+                logger.warning("MCP 작업 접수 기록 저장 실패: %s", exc)
+                raise McpError("JOB_STORAGE_ERROR", "작업을 기록하지 못했습니다. 저장소를 확인한 뒤 다시 제출하세요.") from exc
             self._records[record.job_id] = record
-            self._persist(record)
             if self._active is None:
                 self._start_locked(record)
             else:
                 self._queue.append(record.job_id)
-                self._persist(record)
             return record
 
     def get(self, job_id: str) -> JobRecord:

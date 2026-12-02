@@ -107,7 +107,7 @@ def main() -> int:
 
     failed = input_path.name.lower() in fail_names
     if not failed:
-        output_file.write_bytes(b"%PDF-1.4 fake")
+        output_file.write_bytes(b"%PDF-1.4\nfake\n%%EOF\n")
     task = {
         "input_file": str(input_path),
         "output_file": str(output_file),

@@ -159,7 +159,7 @@ def test_try_export_pdf_via_print_to_pdf_ex_writes_file(tmp_path: Path) -> None:
         result = original_execute(action_id, hset)
         path = hset.items.get("FileName") or hset.items.get("filename")
         if isinstance(path, str):
-            Path(path).write_bytes(b"%PDF-1.4 fake content")
+            Path(path).write_bytes(b"%PDF-1.4\nfake content\n%%EOF\n")
         return result
 
     hwp.HAction.Execute = execute_and_write  # type: ignore[method-assign]
@@ -213,7 +213,7 @@ def test_try_export_run_to_pdf_path(tmp_path: Path) -> None:
     hwp.HAction.Execute = execute_fail  # type: ignore[method-assign]
 
     def run_to_pdf() -> None:
-        out.write_bytes(b"%PDF-run")
+        out.write_bytes(b"%PDF-1.4\nrun\n%%EOF\n")
 
     hwp._doc.XHwpPrint.RunToPDF = run_to_pdf  # type: ignore[method-assign]
 
@@ -234,11 +234,14 @@ def test_remove_incomplete_output_keeps_unchanged_existing(tmp_path: Path) -> No
 
 def test_is_valid_pdf_file(tmp_path: Path) -> None:
     good = tmp_path / "g.pdf"
-    good.write_bytes(b"%PDF-1.4 x")
+    good.write_bytes(b"%PDF-1.4\nx\n%%EOF\n")
     bad = tmp_path / "b.pdf"
     bad.write_bytes(b"xxxx")
+    truncated = tmp_path / "truncated.pdf"
+    truncated.write_bytes(b"%PDF-1.4\n1 0 obj\n")
     assert is_valid_pdf_file(good) is True
     assert is_valid_pdf_file(bad) is False
+    assert is_valid_pdf_file(truncated) is False
 
 
 def test_resolve_pdf_printer_candidates_fallback() -> None:
@@ -262,7 +265,7 @@ def test_try_export_waits_for_asynchronously_written_pdf(tmp_path: Path, monkeyp
         del action_id
         path = hset.items.get("FileName") or hset.items.get("filename")
         assert isinstance(path, str)
-        threading.Timer(0.3, lambda: Path(path).write_bytes(b"%PDF-1.4 late content")).start()
+        threading.Timer(0.3, lambda: Path(path).write_bytes(b"%PDF-1.4\nlate content\n%%EOF\n")).start()
         return True
 
     hwp.HAction.Execute = execute_later  # type: ignore[method-assign]

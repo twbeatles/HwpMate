@@ -23,6 +23,10 @@ python tools/hwp_com_smoke.py --input (Join-Path $qaInput 'sample.hwpx') --forma
 
 ### 검증 환경과 기대 결과
 
+실제 COM 자동 회귀는 Actions의 **HwpMate COM regression**에서 실행한다. 정품 한글 2022 또는 2024와 PDF 프린터가 설치된 전용 Windows x64 러너를 각 버전에 맞는 `hwp-2022` 또는 `hwp-2024` 라벨로 등록한다. 한글을 실행할 수 있는 관리자 사용자 세션에서 러너를 운영한다. 러너가 준비되면 수동 실행할 수 있으며, `HWPMATE_COM_QA_ENABLED=true`를 설정하면 주간 일정에 포함된다. 자동 검증은 합성 HWP/HWPX, PDF 두 전략, 다중 페이지 PNG 및 원본 해시를 확인한다.
+
+관리자 GUI 드롭·호환 대화상자와 서로 다른 실제 볼륨 간 포터블 EXE 교체·롤백은 아래 수동 항목에서 확인한다. 검증 결과에 Windows, 한글 버전과 빌드, 권한, PDF 엔진, 출력을 다시 열었는지 기록한다.
+
 | 환경 | 확인할 동작 |
 | --- | --- |
 | Windows 10/11 x64, 지원 한글 2018/2020/2022/2024 설치 | 지원 버전별로 합성 HWP/HWPX 변환, PDF 양쪽 엔진, DOCX 확인 창, 3쪽 이미지, 출력 재개방을 확인한다. |

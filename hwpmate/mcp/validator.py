@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..constants import FORMAT_TYPES
-from ..services.artifact_policy import is_valid_hwpx_file
+from ..services.artifact_policy import has_complete_pdf_markers, is_valid_hwpx_file
 from .config import McpConfig
 from .errors import McpError
 from .jobs import TERMINAL_STATES, JobManager
@@ -21,8 +21,6 @@ _HTML_EXTENSIONS = {".html", ".htm"}
 
 def _signature_ok(format_type: str, head: bytes, text_head: str) -> tuple[bool, str]:
     fmt = format_type.upper()
-    if fmt == "PDF":
-        return (head.startswith(b"%PDF-"), "PDF 서명(%PDF-) 없음")
     if fmt in ("DOCX", "ODT"):
         return (head.startswith(b"PK\x03\x04"), "ZIP 컨테이너 서명 없음")
     if fmt == "HWP":
@@ -112,7 +110,9 @@ def validate_job_outputs(
                 if path.suffix.lower() not in allowed_extensions:
                     entry["reasons"].append(f"확장자 불일치(기대 {expected_ext})")
                     continue
-                if format_type == "HWPX":
+                if format_type == "PDF":
+                    ok, reason = has_complete_pdf_markers(path), "PDF 헤더 서명 또는 끝 표시(%%EOF) 검사 실패"
+                elif format_type == "HWPX":
                     ok, reason = is_valid_hwpx_file(path), "HWPX ZIP/문서 구조 검사 실패"
                 else:
                     with path.open("rb") as handle:

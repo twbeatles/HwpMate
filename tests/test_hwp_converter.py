@@ -21,7 +21,7 @@ class FakeHwp:
         save_results=None,
         write_output: bool = True,
         write_output_on_failure: bool = False,
-        output_content: bytes = b"%PDF-1.4\n",
+        output_content: bytes = b"%PDF-1.4\n%%EOF\n",
         aux_suffix: str | None = None,
     ) -> None:
         self.open_result = open_result
@@ -319,7 +319,7 @@ def test_convert_file_pdf_print_first_skips_saveas_when_print_ok(
 
     def fake_export(hwp, path, **kwargs):
         del hwp, kwargs
-        Path(path).write_bytes(b"%PDF-1.4 x")
+        Path(path).write_bytes(b"%PDF-1.4\nx\n%%EOF\n")
         return True, "print_to_pdf_ex"
 
     monkeypatch.setattr(
@@ -348,7 +348,7 @@ def test_convert_file_pdf_saveas_first_falls_back_to_print(
 
     def fake_export(hwp, path, **kwargs):
         del hwp, kwargs
-        Path(path).write_bytes(b"%PDF-1.4 fallback")
+        Path(path).write_bytes(b"%PDF-1.4\nfallback\n%%EOF\n")
         return True, "print_to_pdf_ex"
 
     monkeypatch.setattr(
@@ -596,6 +596,70 @@ def test_convert_file_accepts_hwp_page_numbered_images(tmp_path: Path) -> None:
     assert success is True, error
     assert converter.last_created_files == [tmp_path / "sample001.png"]
     assert source.read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.parametrize("mode", ["shorter", "save_failed", "cancel", "publish_failed", "publish_cancel", "fallback"])
+def test_image_export_publishes_complete_page_sets(tmp_path: Path, monkeypatch, mode: str) -> None:
+    import os
+
+    from hwpmate.services.hwp_converter import converter as converter_impl
+
+    monkeypatch.setattr(converter_impl, "DOCUMENT_LOAD_DELAY", 0)
+    source = tmp_path / "doc.hwp"
+    source.write_bytes(b"source")
+    first, second = tmp_path / "doc001.png", tmp_path / "doc002.png"
+    first.write_bytes(b"old one")
+    second.write_bytes(b"old two")
+    neighbor = tmp_path / "doc0010.png"
+    neighbor.write_bytes(b"unrelated")
+    canceled = False
+
+    class FakePages(FakeHwp):
+        def SaveAs(self, path, format_name, options=None):
+            nonlocal canceled
+            base = Path(path)
+            base.with_name("doc001.png").write_bytes(b"new one")
+            if mode in {"publish_failed", "publish_cancel"} or (mode == "fallback" and options is None):
+                base.with_name("doc002.png").write_bytes(b"partial two")
+            canceled = mode == "cancel"
+            return mode != "save_failed" and not (mode == "fallback" and options is None)
+
+    if mode == "publish_failed":
+        if os.name == "nt":
+            original_rename = Path.rename
+
+            def rename(path, target):
+                if path.name == "doc002.png" and Path(target) == second:
+                    raise PermissionError("publication blocked")
+                return original_rename(path, target)
+
+            monkeypatch.setattr(Path, "rename", rename)
+        else:
+            original_link = os.link
+
+            def link(path, target):
+                if Path(path).name == "doc002.png" and Path(target) == second:
+                    raise PermissionError("publication blocked")
+                return original_link(path, target)
+
+            monkeypatch.setattr(os, "link", link)
+
+    engine = build_converter(FakePages())
+    def is_canceled() -> bool:
+        return canceled or (mode == "publish_cancel" and first.is_file() and first.read_bytes() == b"new one")
+
+    success, _ = engine.convert_file(source, tmp_path / "doc.png", "PNG", cancel_check=is_canceled)
+    assert success == (mode in {"shorter", "fallback"})
+    if success:
+        assert first.read_bytes() == b"new one"
+        assert not second.exists()
+        assert engine.last_created_files == [first]
+    else:
+        assert first.read_bytes() == b"old one"
+        assert second.read_bytes() == b"old two"
+    assert source.read_bytes() == b"source"
+    assert neighbor.read_bytes() == b"unrelated"
+    assert not any(path.is_dir() for path in tmp_path.iterdir())
 
 
 def test_convert_file_odt_uses_odf_then_falls_back_to_odt(tmp_path: Path) -> None:
@@ -920,7 +984,7 @@ def test_failed_pdf_export_preserves_existing_or_competing_output(
 
     def produce(path: str) -> None:
         nonlocal canceled
-        Path(path).write_bytes(b"broken" if failure == "invalid" else b"%PDF-1.4\nnew")
+        Path(path).write_bytes(b"broken" if failure == "invalid" else b"%PDF-1.4\nnew\n%%EOF\n")
         assert Path(path) != output
         if failure == "cancel":
             canceled = True
@@ -967,3 +1031,25 @@ def test_html_requires_changed_body_and_reports_actual_htm(tmp_path: Path) -> No
     assert engine.convert_file(source, output, "HTML") == (True, None)
     assert engine.last_output_size == output.with_suffix(".htm").stat().st_size
     assert set(engine.last_created_files) == {output.with_suffix(".htm"), output.with_suffix(".css")}
+
+
+def test_html_shared_resource_is_reused_only_when_identical(tmp_path: Path) -> None:
+    class FakeHtml(FakeHwp):
+        def SaveAs(self, path, format_name, options=None):
+            output = Path(path)
+            output.write_text('<html><img src="PICAB.png"></html>', encoding="utf-8")
+            output.with_name("PICAB.png").write_bytes(self.output_content)
+            return True
+
+    source = tmp_path / "doc.hwp"
+    source.write_bytes(b"source")
+    asset = tmp_path / "PICAB.png"
+    asset.write_bytes(b"shared")
+    output = tmp_path / "doc.html"
+    engine = build_converter(FakeHtml(output_content=b"changed"))
+    assert not engine.convert_file(source, output, "HTML")[0]
+    assert not output.exists()
+    assert asset.read_bytes() == b"shared"
+    engine = build_converter(FakeHtml(output_content=b"shared"))
+    assert engine.convert_file(source, output, "HTML")[0]
+    assert set(engine.last_created_files) == {output, asset}

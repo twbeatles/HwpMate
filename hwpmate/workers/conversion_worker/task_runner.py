@@ -13,6 +13,7 @@ from pathlib import Path
 from ...constants import MAX_RETRY_COUNT, RETRY_DELAY_SECONDS
 from ...logging_config import get_logger
 from ...models import ConversionTask, PlannedConversion
+from ...services.artifact_policy import uses_auxiliary_artifacts
 from ...services.hwp_print_settings import normalize_pdf_export_mode
 from ...services.task_planner import TaskPlanner
 from .backup import create_backup
@@ -172,6 +173,9 @@ def execute_task(
     set_pdf_overwrite = getattr(converter, "set_pdf_overwrite", None)
     if options.format_type == "PDF" and callable(set_pdf_overwrite):
         set_pdf_overwrite(options.overwrite)
+    set_auxiliary_overwrite = getattr(converter, "set_auxiliary_overwrite", None)
+    if uses_auxiliary_artifacts(options.format_type) and callable(set_auxiliary_overwrite):
+        set_auxiliary_overwrite(options.overwrite)
     success = False
     error: str | None = None
     reconnected = False
