@@ -22,7 +22,7 @@ from hwpmate.constants import (  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.models import ConversionSummary, ConversionTask  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.path_utils import com_path_candidates  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_converter import HWPConverter, get_registered_hwp_progids  # noqa: E402 -- sys.path bootstrap above
-from hwpmate.services.hwp_converter.artifact_snapshot import is_valid_hwp5_file  # noqa: E402 -- sys.path bootstrap above
+from hwpmate.services.artifact_policy import is_valid_hwp5_file  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_converter.com_types import HwpAutomation, is_com_failure_result  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_converter.process_snapshot import _snapshot_hwp_pids  # noqa: E402 -- sys.path bootstrap above
 from hwpmate.services.hwp_print_settings import is_valid_pdf_file  # noqa: E402 -- sys.path bootstrap above

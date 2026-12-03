@@ -171,3 +171,9 @@ HwpMate의 GUI·CLI는 작업 실행기와 COM 변환기를 공유한다. MCP는
 Windows 11 x64, 일반 권한, 한글 2022 `12.0.0.4645`에서 합성 입력으로 PNG 3쪽 → 1쪽 덮어쓰기, HTML, HWPX → HWP, PrintToPDFEx PDF, 체크포인트 재사용과 원본 해시 보존을 확인했다. 한글 2024 매트릭스는 해당 전용 러너가 필요하다.
 
 기본 pytest **441개**, Pyright, 변경 Python 파일의 Ruff 검사, 소스 `--smoke`와 PyInstaller 빌드를 통과했다. [테스트 설정](pytest.ini) · [빌드 설정](hwp_converter.spec)
+
+### HWP/HWPX 저장 후속 구현 (2026-12-03)
+
+GUI와 CLI 공통 실행 경로에서 문서를 여는 중 같은 이름의 출력이 생기면 HWP와 HWPX가 이를 덮어쓰는 문제를 모의 COM으로 재현했다. 각 시도를 임시 경로에 격리하고 검증된 파일을 빈 경로에만 반영하도록 수정했다. MCP도 변환기와 같은 HWP 5·HWPX 구조 검사를 적용한다. [저장 구현](hwpmate/services/hwp_converter/converter.py) · [공통 검사](hwpmate/services/artifact_policy.py)
+
+한글 2022·2024 COM 워크플로에 `GetTextFile` 강제 복구 및 재개방과 DOCX·RTF 호환 옵션 비교를 추가했다. [검증 절차](HWP_COM_SMOKE_TEST_CHECKLIST.md)

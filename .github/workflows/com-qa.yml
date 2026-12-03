@@ -44,6 +44,51 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'HWP conversion failed' }
           python tools/hwp_com_smoke.py --input $hwpx --formats HWP,PDF --output-dir (Join-Path $root 'HWPX outputs')
           if ($LASTEXITCODE -ne 0) { throw 'HWPX conversion failed' }
+          $fallbackReport = Join-Path $root 'hwp-fallback.json'
+          python tools/hwp_com_smoke.py --input $hwpx --format HWP --hwp-get-text-file --output-dir (Join-Path $root 'HWP fallback') --result-json $fallbackReport
+          if ($LASTEXITCODE -ne 0) { throw 'HWP GetTextFile conversion failed' }
+          $fallbackTask = (Get-Content -LiteralPath $fallbackReport -Raw | ConvertFrom-Json).tasks[0]
+          if ($fallbackTask.export_method -ne 'get_text_file_hwp' -or !$fallbackTask.is_valid_hwp5 -or !$fallbackTask.hwp5_reopened) {
+            throw 'GetTextFile did not produce a reopenable HWP 5 document'
+          }
+          $optimizedReport = Join-Path $root 'compat-optimized.json'
+          $controlReport = Join-Path $root 'compat-control.json'
+          python tools/hwp_com_smoke.py --input $hwpx --formats DOCX,RTF --try-savesametime --output-dir (Join-Path $root 'compat optimized') --result-json $optimizedReport
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility conversion with savesametime failed' }
+          python tools/hwp_com_smoke.py --input $hwpx --formats DOCX,RTF --no-try-savesametime --output-dir (Join-Path $root 'compat control') --result-json $controlReport
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility conversion without savesametime failed' }
+          @'
+          import json
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          def read_tasks(report):
+              tasks = json.loads(Path(report).read_text(encoding="utf-8"))["tasks"]
+              return {Path(task["output_file"]).suffix: task for task in tasks}
+
+          def docx_parts(path):
+              with ZipFile(path) as archive:
+                  return {
+                      name: archive.read(name)
+                      for name in archive.namelist()
+                      if not name.startswith("docProps/")
+                  }
+
+          optimized, control = map(read_tasks, sys.argv[1:])
+          for ext in (".docx", ".rtf"):
+              fast, base = optimized[ext], control[ext]
+              fast_count = fast["compat_dialog_responses"]
+              base_count = base["compat_dialog_responses"]
+              print(f"{ext}: {fast['export_method']} ({fast_count}) / {base['export_method']} ({base_count})")
+              if base["export_method"] == "saveas_3_savesametime" or fast_count > base_count:
+                  raise SystemExit(f"Unexpected compatibility dialog behavior for {ext}")
+              first, second = Path(fast["output_file"]), Path(base["output_file"])
+              contents = docx_parts if ext == ".docx" else Path.read_bytes
+              if contents(first) != contents(second):
+                  raise SystemExit(f"Compatibility save changed the output contents for {ext}")
+          '@ | python - $optimizedReport $controlReport
+          if ($LASTEXITCODE -ne 0) { throw 'Compatibility output comparison failed' }
           $printed = Join-Path $root 'print outputs'
           $report = Join-Path $root 'print-report.json'
           python hwptopdf-hwpx_v4.py --input $source --format PDF --output $printed --no-backup --timeout 120 --pdf-export-mode print_to_pdf_ex_first --report $report

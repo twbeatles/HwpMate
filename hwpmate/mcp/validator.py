@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..constants import FORMAT_TYPES
-from ..services.artifact_policy import has_complete_pdf_markers, is_valid_hwpx_file
+from ..services.artifact_policy import has_complete_pdf_markers, validate_document_signature
 from .config import McpConfig
 from .errors import McpError
 from .jobs import TERMINAL_STATES, JobManager
@@ -23,8 +23,6 @@ def _signature_ok(format_type: str, head: bytes, text_head: str) -> tuple[bool, 
     fmt = format_type.upper()
     if fmt in ("DOCX", "ODT"):
         return (head.startswith(b"PK\x03\x04"), "ZIP 컨테이너 서명 없음")
-    if fmt == "HWP":
-        return (head.startswith(b"\xd0\xcf\x11\xe0"), "OLE 문서 서명 없음")
     if fmt == "PNG":
         return (head.startswith(b"\x89PNG"), "PNG 서명 없음")
     if fmt == "JPG":
@@ -112,8 +110,9 @@ def validate_job_outputs(
                     continue
                 if format_type == "PDF":
                     ok, reason = has_complete_pdf_markers(path), "PDF 헤더 서명 또는 끝 표시(%%EOF) 검사 실패"
-                elif format_type == "HWPX":
-                    ok, reason = is_valid_hwpx_file(path), "HWPX ZIP/문서 구조 검사 실패"
+                elif format_type in {"HWP", "HWPX"}:
+                    document_error = validate_document_signature(path, format_type)
+                    ok, reason = document_error is None, document_error or ""
                 else:
                     with path.open("rb") as handle:
                         head = handle.read(4096 if format_type == "HTML" else 16)

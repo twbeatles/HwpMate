@@ -14,6 +14,7 @@ import pytest
 
 from hwpmate.mcp.errors import McpError
 from hwpmate.mcp.validator import validate_job_outputs
+from hwpmate.services.artifact_policy import OLE2_MAGIC
 
 
 @dataclass
@@ -62,9 +63,11 @@ def test_validate_accepts_docx_zip_signature(tmp_path: Path) -> None:
     assert result["all_verified"] is True
 
 
-def test_validate_accepts_hwp_ole_signature(tmp_path: Path) -> None:
-    result = _validate(tmp_path, "HWP", b"\xd0\xcf\x11\xe0" + b"\x00" * 32)
-    assert result["all_verified"] is True
+@pytest.mark.parametrize("payload", [OLE2_MAGIC + bytes(512), b"HWP Document File"])
+def test_validate_rejects_hwp_without_valid_structure(tmp_path: Path, payload: bytes) -> None:
+    result = _validate(tmp_path, "HWP", payload)
+    assert result["all_verified"] is False
+    assert "HWP" in result["invalid"][0]["reasons"][0]
 
 
 def test_validate_accepts_jpg_with_jpeg_extension(tmp_path: Path) -> None:

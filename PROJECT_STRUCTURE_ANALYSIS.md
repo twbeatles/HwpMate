@@ -80,7 +80,7 @@
 | `services/file_selection_store.py` | 순서 유지 + 대소문자 비민감 중복 제거 |
 | `services/task_planner.py` | 모드별 작업 생성, 동일 형식 건너뜀 분리, 출력 충돌 해소 |
 | `services/hwp_converter/` | COM 연결·SaveAs/PDF 전략·Toolhelp PID (패키지; `com_types`/`process_snapshot`/`converter` 등). 소유 PID는 부모가 DcomLaunch(`svchost.exe`)인 한글만(`select_com_launched_pids`), 연결 끊김 HRESULT 감지·`is_alive()` |
-| `services/artifact_policy.py` | 보조 산출물 판정: 이미지 `{stem}NNN` 페이지 파일만, HTML 같은 stem 파일·`{stem}_files` 폴더·`PIC*`(스냅샷 전용), 원본 `.hwp/.hwpx` 제외 |
+| `services/artifact_policy.py` | 변환기·MCP 공통 HWP 5/HWPX 구조 검사와 산출물 후보 판정. 이미지 `{stem}NNN` 페이지 파일, HTML 같은 stem 파일·`{stem}_files` 폴더·`PIC*`(스냅샷 전용)를 판정하고 원본 `.hwp/.hwpx`를 보조 산출물에서 제외 |
 | `services/hwp_print_settings/` | PrintMethod=0 리셋, PrintToPDFEx/RunToPDF, 가상 프린터 탐지 (물리 Print Execute 금지) |
 | `services/hwp_security_module.py` | 보안승인 DLL 설치·SHA-256·HKCU 등록 |
 | `services/hwp_security_session.py` | 전면화/자동 클릭 세션 정책 |

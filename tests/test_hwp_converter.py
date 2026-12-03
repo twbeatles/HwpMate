@@ -10,7 +10,7 @@ import pytest
 
 from hwpmate.constants import HWP_MESSAGE_BOX_MODE, HWP_PROGIDS
 from hwpmate.services.hwp_converter import HWPConverter
-from hwpmate.services.hwp_converter.artifact_snapshot import OLE2_MAGIC, is_valid_hwp5_file
+from hwpmate.services.artifact_policy import OLE2_MAGIC, is_valid_hwp5_file
 
 
 class FakeHwp:
@@ -869,7 +869,6 @@ def test_hwp_recovers_through_get_text_file_and_removes_staged_hwpx(tmp_path: Pa
     sibling = tmp_path / "report (1).hwpx"
     sibling.write_bytes(b"PK\x03\x04existing")
     output = tmp_path / "report.hwp"
-    output.write_bytes(b"old output")
     fake = ForcedHwpx(output_content=b"PK\x03\x04bad", save_results=[save_result] * 4)
     encoded = base64.b64encode(_hwp5_bytes()).decode("ascii")
     fake.encoded_hwp = f"{encoded[:96]}\r\n{encoded[96:]}\x00\r\n "
@@ -886,19 +885,18 @@ def test_hwp_recovers_through_get_text_file_and_removes_staged_hwpx(tmp_path: Pa
     assert set(tmp_path.iterdir()) == {source, sibling, output}
 
 
-def test_hwp_failed_recovery_preserves_existing_destination(tmp_path: Path) -> None:
+def test_hwp_failed_recovery_rejects_header_only_output(tmp_path: Path) -> None:
     source = tmp_path / "source.hwpx"
     source.write_bytes(b"PK\x03\x04source")
-    output = tmp_path / "existing.hwp"
-    output.write_bytes(b"previous output")
-    fake = FakeHwp(output_content=b"PK\x03\x04bad")
+    output = tmp_path / "output.hwp"
+    fake = FakeHwp(output_content=b"HWP Document File")
     fake.encoded_hwp = base64.b64encode(OLE2_MAGIC + bytes(512)).decode("ascii")
 
     success, error = build_converter(fake).convert_file(source, output, "HWP")
 
     assert not success and error and "GetTextFile" in error
-    assert output.read_bytes() == b"previous output"
-    assert set(tmp_path.iterdir()) == {source, output}
+    assert fake.get_text_file_calls == [("HWP", "")]
+    assert set(tmp_path.iterdir()) == {source}
 
 
 @pytest.mark.parametrize(("auto_continue", "expected_options"), [(True, ["savesametime:true", None, ""]), (False, [None, ""])])
@@ -930,11 +928,7 @@ def test_compat_saveas_falls_back_when_first_call_produces_no_file(tmp_path: Pat
     assert converter.last_export_method == "saveas_2"
 
 
-def test_convert_file_hwpx_requires_document_structure(tmp_path: Path) -> None:
-    source = tmp_path / "sample.hwp"
-    source.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
-
-    ok_out = tmp_path / "ok.hwpx"
+def _hwpx_bytes() -> bytes:
     archive = BytesIO()
     with ZipFile(archive, "w") as zipped:
         zipped.writestr("mimetype", "application/hwp+zip")
@@ -947,7 +941,15 @@ def test_convert_file_hwpx_requires_document_structure(tmp_path: Path) -> None:
             </manifest><spine><itemref idref="header"/><itemref idref="section0"/></spine>
             </package>
         """)
-    ok_conv = build_converter(FakeHwp(output_content=archive.getvalue()))
+    return archive.getvalue()
+
+
+def test_convert_file_hwpx_requires_document_structure(tmp_path: Path) -> None:
+    source = tmp_path / "sample.hwp"
+    source.write_bytes(OLE2_MAGIC)
+
+    ok_out = tmp_path / "ok.hwpx"
+    ok_conv = build_converter(FakeHwp(output_content=_hwpx_bytes()))
     success, error = ok_conv.convert_file(source, ok_out, "HWPX")
     assert success is True, error
 
@@ -960,11 +962,69 @@ def test_convert_file_hwpx_requires_document_structure(tmp_path: Path) -> None:
     assert error2 is not None and "HWP/OLE2" in error2
     assert not bad_out.exists()
 
-    for data in (b"PK\x03\x04hwpx", archive.getvalue()[:-16]):
+    for data in (b"PK\x03\x04hwpx", _hwpx_bytes()[:-16]):
         broken = build_converter(FakeHwp(output_content=data))
         success, error = broken.convert_file(source, bad_out, "HWPX")
         assert not success and error and "ZIP/문서 구조" in error
         assert not bad_out.exists()
+
+
+@pytest.mark.parametrize("format_type", ["HWP", "HWPX"])
+@pytest.mark.parametrize("conflict_time", ["before_open", "during_open", "before_publish"])
+def test_hancom_document_export_preserves_competing_output(
+    tmp_path: Path, format_type: str, conflict_time: str
+) -> None:
+    source = tmp_path / ("source.hwpx" if format_type == "HWP" else "source.hwp")
+    source.write_bytes(b"source")
+    output = tmp_path / f"output.{format_type.lower()}"
+    existing = b"competing output"
+    if conflict_time == "before_open":
+        output.write_bytes(existing)
+
+    class CompetingOutput(FakeHwp):
+        def Open(self, path: str, format_name: str, options: str):
+            if conflict_time == "during_open":
+                output.write_bytes(existing)
+            return super().Open(path, format_name, options)
+
+        def Clear(self, option: int = 0):
+            if conflict_time == "before_publish":
+                output.write_bytes(existing)
+            return super().Clear(option)
+
+    fake = CompetingOutput(output_content=_hwp5_bytes() if format_type == "HWP" else _hwpx_bytes())
+    converter = build_converter(fake)
+
+    success, error = converter.convert_file(source, output, format_type)
+
+    assert not success and error and "출력 경로" in error
+    assert output.read_bytes() == existing
+    assert source.read_bytes() == b"source"
+    assert set(tmp_path.iterdir()) == {source, output}
+    assert converter.last_created_files == []
+    assert fake.clear_calls == ([] if conflict_time == "before_open" else [1])
+
+
+def test_hwpx_saveas_attempts_do_not_reuse_failed_output(tmp_path: Path) -> None:
+    source = tmp_path / "source.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / "output.hwpx"
+
+    class StaleOutput(FakeHwp):
+        def SaveAs(self, path: str, format_name: str, options: str | None = None):
+            self.save_calls.append((path, format_name, options))
+            if len(self.save_calls) == 1:
+                Path(path).write_bytes(_hwpx_bytes())
+                return False
+            return True
+
+    fake = StaleOutput()
+    success, error = build_converter(fake).convert_file(source, output, "HWPX")
+
+    assert not success and error
+    assert [options for _, _, options in fake.save_calls[:2]] == [None, ""]
+    assert not output.exists()
+    assert set(tmp_path.iterdir()) == {source}
 
 
 @pytest.mark.parametrize("mode", ["saveas_first", "print_to_pdf_ex_first"])

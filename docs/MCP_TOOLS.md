@@ -53,7 +53,7 @@ canceled | interrupted | rejected_busy | expired`.
 ## hwpmate_validate_artifacts (읽기)
 
 `{job_id}` → `{checked, verified, invalid: [{path, reasons}], all_verified, verification_state}`.
-성공 항목을 대상으로 존재·크기·확장자·형식 서명을 검사한다. HWPX는 ZIP과 문서 구조도 확인한다. HTML은 본문을 검사하고 보조 파일은 존재 여부와 크기를 확인한다. 검증 결과는 출력의 파일 형식과 구성에 대한 점검이다.
+성공 항목을 대상으로 존재·크기·확장자·형식 서명을 검사한다. HWP와 HWPX는 변환기와 같은 구조 검사를 적용한다. HWP 5는 OLE2의 `FileHeader`와 `DocInfo`를, HWPX는 ZIP 패키지와 문서 헤더·본문을 확인한다. HTML은 본문을 검사하고 보조 파일은 존재 여부와 크기를 확인한다.
 
 `verification_state`는 `verified`, `failed`, `no_artifacts` 중 하나다. 검증 대상이 없으면 `checked=0`, `all_verified=false`, `verification_state=no_artifacts`다.
 

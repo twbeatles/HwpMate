@@ -25,7 +25,9 @@ from ...path_utils import com_path_candidates
 from ..artifact_policy import (
     IMAGE_ARTIFACT_FORMATS,
     is_html_document,
+    is_valid_hwp5_file,
     uses_auxiliary_artifacts,
+    validate_document_signature,
 )
 from ..hwp_print_settings import (
     EXPORT_METHOD_SAVEAS_2,
@@ -46,10 +48,8 @@ from .artifact_snapshot import (
     _changed_artifacts,
     _snapshot_artifacts,
     _snapshot_file,
-    is_valid_hwp5_file,
     publish_auxiliary_output,
     remove_new_attempt_artifacts,
-    validate_document_signature,
 )
 from .com_types import HwpAutomation, is_com_failure_result, pythoncom, require_pywin32
 from .process_snapshot import (
@@ -425,11 +425,14 @@ class HWPConverter:
             output_file = Path(str(output_path))
             format_key = str(format_type).upper()
             has_auxiliary = uses_auxiliary_artifacts(format_key)
+            is_hancom_document = format_key in {"HWP", "HWPX"}
             self.last_created_files = []
             self.last_output_size = None
             self.last_output_mtime = None
             self.last_save_format = None
             self.last_export_method = None
+            if is_hancom_document and os.path.lexists(output_file):
+                return False, f"출력 경로에 이미 파일이 있습니다: {output_file.name}"
             previous_pdf = _snapshot_file(output_file) if format_key == "PDF" else None
             if previous_pdf is not None and not self._overwrite_pdf_output:
                 return False, f"출력 경로에 이미 파일이 있습니다: {output_file.name}"
@@ -570,7 +573,8 @@ class HWPConverter:
                                 attempt_dir = isolated_root / str(attempt_number)
                                 attempt_number += 1
                                 attempt_dir.mkdir()
-                                attempt_output = attempt_dir / output_file.name
+                                name = f"o.{format_key.lower()}" if is_hancom_document else output_file.name
+                                attempt_output = attempt_dir / name
                                 candidates = com_path_candidates(attempt_output)
                                 if path_index >= len(candidates):
                                     continue
@@ -583,6 +587,15 @@ class HWPConverter:
                                     raise RuntimeError(
                                         f"SaveAs returned failure: {save_result!r}"
                                     )
+                                if is_hancom_document and attempt_output is not None:
+                                    error = validate_document_signature(attempt_output, format_key)
+                                    if error:
+                                        if format_key == "HWP" and not attempt_output.exists() and any(
+                                            path.suffix.lower() == ".hwpx"
+                                            for path in attempt_output.parent.iterdir()
+                                        ):
+                                            error = f"HWP 대신 HWPX 파일이 생성되었습니다. {output_file.name}"
+                                        raise ValueError(error)
                                 if bypass_compat:
                                     after = _snapshot_file(output_file)
                                     if after is None or after.size <= 0 or after == previous:
@@ -663,41 +676,35 @@ class HWPConverter:
                             save_error = f"출력 파일이 갱신되지 않았습니다: {output_file.name}"
                         else:
                             save_error = f"유효한 PDF가 생성되지 않았습니다: {output_file.name}"
-            elif format_key == "HWP":
-                if Path(input_path).resolve() == output_file.resolve():
-                    raise ValueError("원본 문서와 HWP 출력 경로가 같습니다.")
-                # 한글이 다른 확장자나 이름으로 저장해도 이번 시도의 임시 폴더에만 남는다.
-                with TemporaryDirectory(prefix=COM_STAGING_PREFIX, dir=output_file.parent) as temp_dir:
-                    staged = Path(temp_dir) / "o.hwp"
+            elif is_hancom_document:
+                with TemporaryDirectory(
+                    prefix=COM_STAGING_PREFIX, dir=output_file.parent, ignore_cleanup_errors=True
+                ) as temp_dir:
+                    staging_root = Path(temp_dir)
                     try:
-                        if _try_saveas(com_path_candidates(staged)):
-                            save_error = validate_document_signature(staged, "HWP")
-                            exported = save_error is None
-                        if not exported and not _cancelled():
-                            if any(path.suffix.lower() == ".hwpx" for path in staged.parent.iterdir()):
-                                save_error = f"HWP 대신 HWPX 파일이 생성되었습니다. {output_file.name}"
-                            logger.debug(f"HWP GetTextFile 폴백: {save_error}")
-                            staged = staged.with_name(".get-text-file")
-                            exported = _recover_hwp(staged)
+                        exported = _try_saveas(isolated_root=staging_root)
+                        if not exported and format_key == "HWP" and not _cancelled():
+                            staged_output = staging_root / ".get-text-file"
+                            exported = _recover_hwp(staged_output)
                     finally:
                         # SaveAs로 열린 파일의 Windows 잠금을 해제한 뒤 이동·정리한다.
                         document_close_attempted = True
                         try:
                             hwp.Clear(option=1)
                         except Exception as exc:
-                            logger.warning(f"HWP 임시 문서 닫기 실패: {exc}")
-                    if exported and not _cancelled():
-                        previous = before_artifacts.get(output_file)
-                        if _snapshot_file(output_file) != previous:
-                            raise FileExistsError(f"변환 중 출력 경로가 변경되었습니다. {output_file.name}")
-                        if previous is not None:
-                            staged.replace(output_file)
-                        elif os.name == "nt":
-                            staged.rename(output_file)
-                        else:
-                            os.link(staged, output_file)
-                    else:
-                        exported = False
+                            logger.warning("임시 한글 문서 닫기 실패: %s", exc)
+                    if exported and staged_output is not None and not _cancelled():
+                        try:
+                            if os.name == "nt":
+                                staged_output.rename(output_file)
+                            else:
+                                os.link(staged_output, output_file)
+                        except FileExistsError as exc:
+                            raise FileExistsError(
+                                f"변환 중 출력 경로에 파일이 생겼습니다: {output_file.name}"
+                            ) from exc
+                        published = [output_file]
+                    exported = bool(published)
             elif has_auxiliary:
                 with TemporaryDirectory(prefix=COM_STAGING_PREFIX, dir=output_file.parent, ignore_cleanup_errors=True) as temp_dir:
                     try:
@@ -729,7 +736,7 @@ class HWPConverter:
                         pass
                 if _cancelled():
                     return False, "사용자 취소"
-                if format_key not in {"HWP", "PDF"} and not has_auxiliary:
+                if format_key != "PDF" and not (is_hancom_document or has_auxiliary):
                     _cleanup_failed_artifacts()
                 return False, save_error or "내보내기 실패"
 
@@ -777,7 +784,7 @@ class HWPConverter:
                         pass
                 if _cancelled():
                     return False, "사용자 취소"
-                if format_key not in {"HWP", "PDF"} and not has_auxiliary:
+                if format_key != "PDF" and not (is_hancom_document or has_auxiliary):
                     _cleanup_failed_artifacts()
                 return False, artifact_error
 
@@ -787,18 +794,6 @@ class HWPConverter:
             )
             if format_key == "HTML":
                 representative = next(path for path in changed_files if is_html_document(path, output_file))
-            if format_key == "HWPX":
-                sig_error = validate_document_signature(representative, format_key)
-                if sig_error is not None:
-                    logger.warning(f"문서 시그니처 검증 실패: {sig_error}")
-                    try:
-                        hwp.Clear(option=1)
-                    except Exception:
-                        pass
-                    if _cancelled():
-                        return False, "사용자 취소"
-                    _cleanup_failed_artifacts()
-                    return False, sig_error
             representative_snapshot = after_artifacts[representative]
             self.last_created_files = changed_files
             self.last_output_size = representative_snapshot.size

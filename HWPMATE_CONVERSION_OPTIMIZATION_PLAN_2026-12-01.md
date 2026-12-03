@@ -4,7 +4,7 @@
 > **참고 저장소:** `twbeatles/HwpLegacySave` (`d:\twbeatles-repos\HwpLegacySave-clean`, 커밋 기준 v1.4.3 / `67ee920` 작업 트리)
 > **작성일:** 2026-12-01 (KST)
 > **기반 근거:** 한컴오피스 한글 2022 (`Office 2022\HOffice120\Bin`, `Hwp.exe` `12.0.0.4645` SHA-256 `8211F34ED67E169C7A957A91BBACB6AA0DED64F642C3E5B112B1EA56CD6BCDD4`) 바이너리 정적 역공학(REA CLI + TypeLib + `pefile` + `dumpbin /DISASM`) 및 `HwpLegacySave` 설계·감사 문서 분석
-> **상태:** HWP 5 출력 복구와 편집기 저장 유지 모드를 구현했습니다. 메시지박스 확장과 P2 후보는 비교 단계입니다. 적용 범위와 검증 결과는 [감사 문서](PROJECT_AUDIT.md#11-변환-최적화-검증-2026-12-01)를 참고하세요.
+> **상태** HWP 5 출력 복구와 편집기 저장 유지 모드를 구현했습니다. 후속 변경에서 HWP/HWPX 출력 충돌 보호와 공통 구조 검사, 실제 COM 회귀를 보강했습니다. 메시지박스 확장과 P2 후보는 비교 단계입니다. [변경 이력](update_history.md) · [COM 검증 절차](HWP_COM_SMOKE_TEST_CHECKLIST.md)
 
 ---
 

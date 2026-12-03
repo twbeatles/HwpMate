@@ -318,10 +318,14 @@ class TaskPlanner:
         same_location: bool,
         format_type: str,
     ) -> None:
-        staging_name = {"PDF": "print.pdf", "HWP": "o.hwp"}.get(format_type)
-        if staging_name is not None:
+        staging_relative = {
+            "PDF": Path("print.pdf"),
+            "HWP": Path(".get-text-file"),
+            "HWPX": Path("0", "o.hwpx"),
+        }.get(format_type)
+        if staging_relative is not None:
             count = sum(
-                is_path_length_risky(task.output_file.parent / (COM_STAGING_PREFIX + "00000000") / staging_name)
+                is_path_length_risky(task.output_file.parent / (COM_STAGING_PREFIX + "00000000") / staging_relative)
                 for task in tasks
             )
             if count:

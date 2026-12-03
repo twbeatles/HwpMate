@@ -11,6 +11,11 @@
 - 배포 산출물: `dist/HWP변환기_v9.2.6.exe` (릴리즈: `HwpMate-v9.2.6.exe`)
 - 보안 모듈 번들: `hwpmate/resources/security/FilePathCheckerModuleExample.dll`
 
+## 2026-12-03 HWP/HWPX 저장 후속 개선
+
+- HWP/HWPX는 저장 시도를 격리하고 변환 중 같은 이름으로 생긴 파일을 보존합니다. HWP 5와 HWPX의 구조 검사를 변환기와 MCP가 공유합니다.
+- 한글 2022·2024 COM 회귀에 `GetTextFile` 강제 복구 및 재개방, DOCX·RTF 호환 확인 창과 출력 비교를 추가했습니다.
+
 ## 2026-12-02 기능 감사 후속 개선
 
 - 이미지·HTML을 임시 위치에서 검증하고 묶음으로 반영합니다. 게시 실패는 이전 파일을 복원하고, 이미지 덮어쓰기 성공은 이전의 초과 페이지를 정리합니다.

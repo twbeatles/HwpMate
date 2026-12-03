@@ -9,85 +9,17 @@ import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from struct import error as StructError
 from tempfile import mkdtemp
-
-import olefile
 
 from ...logging_config import get_logger
 from ..artifact_policy import (
     MAX_AUXILIARY_SCAN_FILES,
     is_artifact_candidate,
     is_html_document,
-    is_valid_hwpx_file,
     iter_candidate_artifact_paths,
 )
 
 logger = get_logger(__name__)
-
-OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-HWP3_MAGIC = b"HWP Document File"
-ZIP_MAGIC = b"PK\x03\x04"
-
-
-def is_valid_hwp5_file(path: Path) -> bool:
-    """HWP 5 CFB의 루트 FileHeader와 읽을 수 있는 DocInfo를 검사한다."""
-    try:
-        if path.stat().st_size < 512:
-            return False
-        with olefile.OleFileIO(str(path), raise_defects=olefile.DEFECT_INCORRECT) as ole:
-            with ole.openstream("FileHeader") as stream:
-                header = stream.read(257)
-            if len(header) != 256 or header[:32].rstrip(b"\0") != HWP3_MAGIC:
-                return False
-            if header[35] != 5:
-                return False
-            size = ole.get_size("DocInfo")
-            if size <= 0:
-                return False
-            with ole.openstream("DocInfo") as stream:
-                stream.seek(0, 2)
-                return stream.tell() == size
-    except (OSError, TypeError, ValueError, IndexError, OverflowError, RecursionError, StructError):
-        return False
-
-
-def validate_document_signature(path: Path, format_type: str) -> str | None:
-    """HWP/HWPX 산출물이 실제 대상 포맷 시그니처와 일치하는지 검사한다.
-
-    한컴 업데이트 등으로 .hwp 저장 시 실제 내용이 HWPX(ZIP)로 기록되는 회귀를
-    조기에 감지하기 위한 검증이며, 통과 시 None, 불일치 시 오류 메시지를 반환한다.
-    """
-    fmt = format_type.upper()
-    if fmt not in {"HWP", "HWPX"}:
-        return None
-    try:
-        with path.open("rb") as handle:
-            header = handle.read(32)
-    except OSError as exc:
-        return f"출력 파일 시그니처를 읽을 수 없습니다: {path.name} ({exc})"
-
-    if fmt == "HWP":
-        if header.startswith(ZIP_MAGIC):
-            return (
-                f"유효한 HWP 문서가 아닙니다 (실제 형식이 HWPX/ZIP으로 저장됨): {path.name}"
-            )
-        if not (header.startswith(OLE2_MAGIC) or header.startswith(HWP3_MAGIC)):
-            return f"유효한 HWP 문서가 아닙니다 (매직 시그니처 검사 실패): {path.name}"
-        if header.startswith(OLE2_MAGIC) and not is_valid_hwp5_file(path):
-            return f"유효한 HWP 5 문서가 아닙니다 (OLE2/FileHeader/DocInfo 검사 실패): {path.name}"
-        return None
-
-    if header.startswith(OLE2_MAGIC):
-        return (
-            f"유효한 HWPX 문서가 아닙니다 (실제 형식이 HWP/OLE2로 저장됨): {path.name}"
-        )
-    if not header.startswith(ZIP_MAGIC):
-        return f"유효한 HWPX 문서가 아닙니다 (매직 시그니처 검사 실패): {path.name}"
-    if not is_valid_hwpx_file(path):
-        return f"유효한 HWPX 문서가 아닙니다 (ZIP/문서 구조 검사 실패): {path.name}"
-    return None
-
 
 @dataclass(frozen=True)
 class _FileSnapshot:
