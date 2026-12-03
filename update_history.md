@@ -4,11 +4,11 @@
 
 ## 현재 상태
 
-- 앱 버전: `v9.2.6`
+- 앱 버전: `v9.2.7`
 - 주 엔트리포인트: `hwptopdf-hwpx_v4.py`
 - 빌드 설정: `hwp_converter.spec`
 - 정적 검사 기준: `pyrightconfig.json`
-- 배포 산출물: `dist/HWP변환기_v9.2.6.exe` (릴리즈: `HwpMate-v9.2.6.exe`)
+- 배포 산출물: `dist/HWP변환기_v9.2.7.exe` (릴리즈: `HwpMate-v9.2.7.exe`)
 - 보안 모듈 번들: `hwpmate/resources/security/FilePathCheckerModuleExample.dll`
 
 ## 2026-12-03 HWP/HWPX 저장 후속 개선
