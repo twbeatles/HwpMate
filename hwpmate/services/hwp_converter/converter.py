@@ -134,6 +134,7 @@ class HWPConverter:
         self.pdf_export_mode: str = PDF_EXPORT_SAVEAS_FIRST
         self._overwrite_pdf_output = True
         self._overwrite_auxiliary_output = True
+        self._overwrite_single_output = True
         # 「호환 문서(배치가 변경될 수 있습니다)」 확인 창 자동 계속 (소유 PID 한정)
         self.auto_continue_compat_dialogs: bool = True
         self.compat_dialog_responses: int = 0
@@ -358,6 +359,9 @@ class HWPConverter:
     def set_auxiliary_overwrite(self, overwrite: bool) -> None:
         self._overwrite_auxiliary_output = overwrite
 
+    def set_single_overwrite(self, overwrite: bool) -> None:
+        self._overwrite_single_output = overwrite
+
     def convert_file(
         self,
         input_path,
@@ -546,9 +550,15 @@ class HWPConverter:
                 return False
 
             def _try_saveas(
-                paths: list[str] = output_save_candidates, *, isolated_root: Path | None = None
+                paths: list[str] = output_save_candidates,
+                *,
+                isolated_root: Path | None = None,
+                verify_output: Path | None = None,
             ) -> bool:
                 nonlocal save_error, staged_output
+                # savesametime 우회 검사는 SaveAs가 실제로 쓴 경로를 봐야 한다.
+                # 단일 파일 스테이징 시에는 임시 파일을 검증한다.
+                verify_target = verify_output if verify_output is not None else output_file
                 errors: list[str] = []
                 attempt_number = 0
                 attempts: list[tuple[str, tuple[str, ...]]] = [
@@ -580,7 +590,7 @@ class HWPConverter:
                                     continue
                                 output_str = candidates[path_index]
                             bypass_compat = method == EXPORT_METHOD_SAVEAS_3_SAVESAMETIME
-                            previous = _snapshot_file(output_file) if bypass_compat else None
+                            previous = _snapshot_file(verify_target) if bypass_compat else None
                             try:
                                 save_result = hwp.SaveAs(output_str, format_name, *options)
                                 if is_com_failure_result(save_result):
@@ -597,7 +607,7 @@ class HWPConverter:
                                             error = f"HWP 대신 HWPX 파일이 생성되었습니다. {output_file.name}"
                                         raise ValueError(error)
                                 if bypass_compat:
-                                    after = _snapshot_file(output_file)
+                                    after = _snapshot_file(verify_target)
                                     if after is None or after.size <= 0 or after == previous:
                                         raise RuntimeError("SaveAs returned without updating the output")
                             except Exception as exc:
@@ -726,7 +736,55 @@ class HWPConverter:
                         )
                     exported = bool(published)
             else:
-                exported = _try_saveas()
+                # E1: 단일 파일 형식(DOCX·RTF·ODT·TXT)도 최종 경로에 직접 쓰지 않고
+                # 같은 볼륨의 임시 위치에 저장한 뒤 검증 후 한 번만 반영한다.
+                previous_single = _snapshot_file(output_file)
+                if previous_single is not None and not self._overwrite_single_output:
+                    # Open 이후 분기라 문서가 열린 채 남지 않게 버리고 반환한다.
+                    try:
+                        hwp.Clear(option=1)
+                    except Exception:
+                        pass
+                    return False, f"출력 경로에 이미 파일이 있습니다: {output_file.name}"
+                with TemporaryDirectory(
+                    prefix=COM_STAGING_PREFIX, dir=output_file.parent, ignore_cleanup_errors=True
+                ) as temp_dir:
+                    staged_single = Path(temp_dir) / f"staged{output_file.suffix}"
+                    if _cancelled():
+                        return False, "사용자 취소"
+                    if not _try_saveas(
+                        com_path_candidates(staged_single), verify_output=staged_single
+                    ):
+                        exported = False
+                    else:
+                        staged_snapshot = _snapshot_file(staged_single)
+                        if staged_snapshot is None:
+                            save_error = f"출력 파일이 생성되지 않았습니다: {output_file.name}"
+                            exported = False
+                        elif staged_snapshot.size == 0:
+                            save_error = f"출력 파일이 비어 있습니다: {output_file.name}"
+                            exported = False
+                        elif _cancelled():
+                            exported = False
+                            save_error = "사용자 취소"
+                        elif _snapshot_file(output_file) != previous_single:
+                            raise FileExistsError(
+                                f"변환 중 출력 경로에 파일이 생겼습니다: {output_file.name}"
+                            )
+                        else:
+                            try:
+                                if previous_single is not None:
+                                    staged_single.replace(output_file)
+                                elif os.name == "nt":
+                                    staged_single.rename(output_file)
+                                else:
+                                    os.link(staged_single, output_file)
+                            except FileExistsError as exc:
+                                raise FileExistsError(
+                                    f"변환 중 출력 경로에 파일이 생겼습니다: {output_file.name}"
+                                ) from exc
+                            published = [output_file]
+                            exported = True
 
             if not exported:
                 if not document_close_attempted:

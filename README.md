@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/twbeatles/HwpMate/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v9.2.7-blue.svg?style=for-the-badge&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v9.2.8-blue.svg?style=for-the-badge&logo=github" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows_10%2F11_(64--bit)-lightgrey.svg?style=for-the-badge&logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/Python-3.10+-3776AB.svg?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
@@ -20,7 +20,7 @@
 > ### 🚀 [초고속 다운로드 (무설치 포터블)]
 > Python 설치나 복잡한 환경 설정 없이, 아래 링크에서 단일 실행 파일(`.exe`)을 다운로드하여 즉시 사용하실 수 있습니다.
 > 
-> 👉 **[최신 버전 HwpMate-v9.2.7.exe 다운로드 (GitHub Releases)](https://github.com/twbeatles/HwpMate/releases/latest)**<br>
+> 👉 **[최신 버전 HwpMate-v9.2.8.exe 다운로드 (GitHub Releases)](https://github.com/twbeatles/HwpMate/releases/latest)**<br>
 > *(x64용입니다. ARM64 PC는 v9.2.1 에셋을 사용하세요. 다운로드 후 마우스 오른쪽 버튼을 클릭하여 **'관리자 권한으로 실행'**해 주세요.)*
 
 ---
@@ -113,7 +113,7 @@ HwpMate는 한글 문서를 일괄 변환하며, 보안 확인 창 처리, COM �
 ```
 
 ### 1단계: 프로그램 실행
-다운로드한 `HwpMate-v9.2.7.exe` 파일을 마우스 우클릭한 뒤 **[관리자 권한으로 실행]**을 클릭합니다.
+다운로드한 `HwpMate-v9.2.8.exe` 파일을 마우스 우클릭한 뒤 **[관리자 권한으로 실행]**을 클릭합니다.
 
 ### 2단계: 문서 또는 폴더 추가
 * **폴더 통째로 변환할 때**: 상단 모드를 **[폴더 일괄 변환]**으로 두고, 변환할 폴더를 창으로 끌어다 놓거나 `[폴더 선택]`을 누릅니다. (하위 폴더를 포함하려면 체크박스 선택)
@@ -141,25 +141,28 @@ HwpMate는 GUI 창 없이 윈도우 작업 스케줄러, 배치 파일(`.bat`), 
 
 ```powershell
 # 1. 단일 파일 변환 (HWP -> PDF)
-HwpMate-v9.2.7.exe --input "C:\문서\보고서.hwp" --format PDF
+HwpMate-v9.2.8.exe --input "C:\문서\보고서.hwp" --format PDF
 
 # 2. 폴더 전체 일괄 변환 (하위 폴더 포함, MS Word DOCX로 변환)
-HwpMate-v9.2.7.exe --input "C:\업무자료" --format DOCX --recursive --output "C:\변환완료"
+HwpMate-v9.2.8.exe --input "C:\업무자료" --format DOCX --recursive --output "C:\변환완료"
 
 # 3. 초고속 변환 (백업 생성 안 함, 기존 파일 덮어쓰기)
-HwpMate-v9.2.7.exe --input "C:\문서폴더" --format PDF --overwrite --no-backup
+HwpMate-v9.2.8.exe --input "C:\문서폴더" --format PDF --overwrite --no-backup
 
 # 4. 모아찍기 해제 인쇄 모드로 PDF 변환 (실패 시 2회 재시도)
-HwpMate-v9.2.7.exe --input "C:\공문서" --format PDF --pdf-export-mode print_to_pdf_ex_first --retry 2
+HwpMate-v9.2.8.exe --input "C:\공문서" --format PDF --pdf-export-mode print_to_pdf_ex_first --retry 2
 
 # 5. 결과를 JSON으로 저장 (CSV는 .csv 확장자)
-HwpMate-v9.2.7.exe --input "C:\문서폴더" --format DOCX --report "C:\변환결과\result.json"
+HwpMate-v9.2.8.exe --input "C:\문서폴더" --format DOCX --report "C:\변환결과\result.json"
 
 # 6. pywin32·업데이트 모듈·번들 DLL 로드 및 무결성 점검
-HwpMate-v9.2.7.exe --smoke
+HwpMate-v9.2.8.exe --smoke
 
-# 7. 한글 편집기에서 HWP 저장 유지 모드로 문서 열기
-HwpMate-v9.2.7.exe --open-hwp-save-mode "C:\문서\보고서.hwp"
+# 7. 실행 전 배치 계획만 확인 (출력·백업·체크포인트를 만들지 않음)
+HwpMate-v9.2.8.exe --input "C:\업무자료" --format DOCX --recursive --output "C:\변환완료" --dry-run --report "C:\변환결과\plan.json"
+
+# 8. 한글 편집기에서 HWP 저장 유지 모드로 문서 열기
+HwpMate-v9.2.8.exe --open-hwp-save-mode "C:\문서\보고서.hwp"
 ```
 
 > CLI는 GUI와 같은 변환 엔진(백업 → 출력 충돌 회피 → 재시도 → 산출물 검증)을 사용합니다. 실행할 변환이 있을 때 GUI나 다른 CLI가 잠금을 보유하면 종료 코드 1을 반환합니다. 건너뜀만 있는 작업은 COM 초기화 전에 리포트를 저장하고 종료 코드 0을 반환합니다. 변환 실패·취소가 없으면 종료 코드 0이며, 리포트 저장 실패와 일부 하위 경로의 스캔 실패는 경고에 표시합니다.
@@ -180,6 +183,7 @@ HwpMate-v9.2.7.exe --open-hwp-save-mode "C:\문서\보고서.hwp"
 | `--retry` | | `1` | 변환 실패 시 자동 재시도 횟수 (`0` ~ `3`) |
 | `--timeout SECONDS` | | `0` | CLI 전체 실행 제한 시간(초). `0`은 제한 없음 |
 | `--checkpoint FILE.jsonl` | | (없음) | 성공한 작업을 파일별로 기록하고 같은 명령에서 검증 후 재사용 |
+| `--dry-run` | | `False` | 실행하지 않고 변환 대상·예상 출력·경고만 표시. 출력 폴더·백업·체크포인트를 만들지 않고 COM을 호출하지 않음. `--report` 지정 시 계획 JSON/CSV 저장, `--report -` 지정 시 계획 JSON을 stdout으로 출력 |
 | `--pdf-export-mode` | | `saveas_first` | PDF 엔진 우선순위 (`saveas_first`: 용지 품질 / `print_to_pdf_ex_first`: 모아찍기 완화) |
 | `--report` | | (없음) | 변환 결과를 CSV 또는 JSON 파일로 저장 (감사 필드 포함). 확장자가 `.json`이면 JSON, 그 외는 확장자를 `.csv`로 바꿔 CSV로 저장 (예: `report.txt` → `report.csv`) |
 | `--no-auto-continue` | | `False` | 한글 「호환 문서(배치가 변경될 수 있습니다)」 확인 창에 자동으로 계속하지 않음 |
@@ -223,11 +227,12 @@ python -m hwpmate.mcp
 ## <a id="faq"></a>❓ 자주 묻는 질문 및 문제 해결 (FAQ)
 
 ### Q1. 한글 프로그램의 "접근 허용" 보안 확인 창이 계속 뜹니다.
-> **A:** HwpMate는 한컴 공식 보안 모듈(`FilePathCheckerModuleExample.dll`)을 내장하고 있어, 변환 시작 시 자동으로 레지스트리에 등록하여 보안 창을 원천 차단합니다.  
-> 만약 보안 창이 계속 뜬다면 프로그램을 반드시 **[관리자 권한으로 실행]**했는지 확인해 주세요. 백신 프로그램 등에 의해 임시 등록이 차단된 경우, HwpMate의 [허용 창 자동 클릭] 기능이 보조 동작하므로 화면 뒤 작업 표시줄을 확인해 주시기 바랍니다.
+> **A:** HwpMate는 한컴 공식 보안 모듈(`FilePathCheckerModuleExample.dll`)을 내장하고 있어, 변환 시작 시 자동으로 레지스트리에 등록하여 보안 창이 뜨지 않도록 시도합니다. 등록에 실패할 수 있으며, 그 경우 [허용 창 자동 클릭] 기능이 보조로 동작하므로 화면 뒤 작업 표시줄을 확인해 주세요.  
+> 만약 보안 창이 계속 뜬다면 프로그램을 반드시 **[관리자 권한으로 실행]**했는지 확인해 주세요. 백신 프로그램 등에 의해 임시 등록이 차단된 경우에도 같은 보조 동작이 적용됩니다.
 
 ### Q2. 반드시 '관리자 권한'으로 실행해야 하나요?
-> **A:** 네, 권장되며 사실상 필수입니다. Windows의 COM 자동화 인터페이스를 통해 백그라운드 한글 프로세스를 안정적으로 제어하고 보안 모듈 레지스트리를 연동하려면 관리자 권한이 요구됩니다.
+> **A:** 배포 EXE와 GUI는 관리자 권한이 필요합니다. Windows의 COM 자동화 인터페이스를 통해 백그라운드 한글 프로세스를 안정적으로 제어하고 보안 모듈 레지스트리를 연동하려면 관리자 권한이 요구됩니다.  
+> 소스 직접 실행 CLI(`hwptopdf-hwpx_v4.py --input ...`)는 관리자 권한 없이도 실행되지만, 보안 모듈 등록과 백그라운드 제어 안정성이 떨어질 수 있습니다. 일반 권한 MCP 호스트에서는 소스 진입점을 권장하며, 자세한 실행 권한 구분은 [docs/MCP.md](docs/MCP.md#실행-권한-중요)를 참고하세요.
 
 ### Q3. 한컴오피스 한글이 설치되어 있지 않은 PC나 리눅스(Linux)에서도 동작하나요?
 > **A:** 변환에는 **한컴오피스 한글 2018 이상이 설치된 Windows 환경**이 필요합니다. 표, 수식, 레이아웃과 글꼴은 출력 형식이나 한글 버전에 따라 달라질 수 있습니다.
@@ -247,7 +252,7 @@ python -m hwpmate.mcp
 > HwpMate는 **COM(DcomLaunch)이 띄운 한글 프로세스만** 앱 소유로 추적합니다. 변환 도중 탐색기에서 `.hwp`를 더블클릭해 연 한글은 추적 대상이 아니므로 창이 숨겨지거나 「강제 종료」·MCP 시간 초과 정리로 종료되지 않습니다. 다만 같은 한글 프로그램을 변환과 동시에 쓰면 느려질 수 있으니 변환이 끝난 뒤 사용하는 것을 권장합니다.
 
 ### Q8. 자동 업데이트 도중 PC가 꺼져서 실행 파일이 사라졌습니다.
-> **A:** 업데이트는 기존 실행 파일을 `<실행파일명>.exe.v<이전버전>.bak`으로 옮긴 뒤 새 파일을 제자리로 옮기는 두 단계로 진행됩니다. 두 단계 사이에서 중단되어 실행 파일이 없다면, 같은 폴더의 가장 최근 `*.exe.v*.bak` 파일 이름에서 `.v<버전>.bak`을 지워 원래 이름(예: `HwpMate-v9.2.7.exe`)으로 바꾸면 이전 버전으로 복구됩니다. 복구 후 앱에서 업데이트를 다시 적용하면 됩니다.
+> **A:** 업데이트는 기존 실행 파일을 `<실행파일명>.exe.v<이전버전>.bak`으로 옮긴 뒤 새 파일을 제자리로 옮기는 두 단계로 진행됩니다. 두 단계 사이에서 중단되어 실행 파일이 없다면, 같은 폴더의 가장 최근 `*.exe.v*.bak` 파일 이름에서 `.v<버전>.bak`을 지워 원래 이름(예: `HwpMate-v9.2.8.exe`)으로 바꾸면 이전 버전으로 복구됩니다. 복구 후 앱에서 업데이트를 다시 적용하면 됩니다.
 
 ---
 

@@ -211,6 +211,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="변환 결과를 저장할 CSV 또는 JSON 경로 (확장자로 형식 결정).",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="실행하지 않고 변환 대상·예상 출력·경고만 표시합니다. "
+        "출력 폴더·백업·체크포인트를 만들지 않고 한글 COM을 호출하지 않습니다. "
+        "--report 지정 시 계획 JSON/CSV을 저장하고, --report - 지정 시 계획 JSON을 stdout으로 출력합니다.",
+    )
+    parser.add_argument(
         "--no-auto-continue",
         action="store_true",
         help="한글 「호환 문서(배치가 변경될 수 있습니다)」 확인 창에 자동으로 계속하지 않습니다.",
@@ -380,6 +387,46 @@ def _write_owned_pids(path_text: str, pids: set[int]) -> None:
         logger.warning(f"소유 한글 PID 기록 실패(무시): {exc}")
 
 
+def _run_cli_dry_run(args: argparse.Namespace, plan, *, started: float) -> int:
+    """읽기 전용 배치 계획 출력 (E3).
+
+    출력 폴더·백업·체크포인트를 만들지 않고 한글 COM을 호출하지 않는다.
+    --report 지정 시 계획(대기 상태 작업 목록)을 JSON/CSV로 저장한다.
+    """
+    print("=== HwpMate CLI 배치 계획 (dry-run: 실행하지 않음) ===")
+    print(
+        f"변환 대상: {len(plan.tasks)}개 | 건너뜀: {plan.skipped_count}개 | 목표 형식: {plan.format_type}"
+    )
+    for warning in plan.warnings:
+        print(f"⚠️ [경고] {warning}")
+    for skipped in plan.skipped_tasks:
+        print(f"⏭️ 건너뜀: {skipped.input_file.name} ({skipped.detail})")
+    for task in plan.tasks:
+        line = f"📄 {task.input_file} ➔ {task.output_file}"
+        if task.conflict_original_output_file is not None:
+            line += (
+                f" (충돌 조정: {task.conflict_original_output_file}"
+                f" -> {task.output_file})"
+            )
+        print(line)
+    print("[안내] 실행 시점의 출력 충돌·외부 파일 생성으로 경로가 다시 조정될 수 있습니다.")
+    print("[안내] 입력 읽기 검사는 실행 시점에 수행되며, 계획 단계에서는 존재·권한만 확인합니다.")
+    if getattr(args, "checkpoint", ""):
+        print("[안내] --checkpoint는 실행 전용이라 계획에 반영하지 않았습니다.")
+    summary = ConversionSummary(
+        format_type=plan.format_type,
+        tasks=[task.snapshot() for task in plan.tasks + plan.skipped_tasks],
+        warnings=list(plan.warnings),
+        elapsed_seconds=time.perf_counter() - started,
+    )
+    if (args.report or "").strip() == "-":
+        # G-1: 자동화용 계획 JSON을 stdout으로 출력한다.
+        print(json.dumps(summary.to_json_dict(), ensure_ascii=False))
+    else:
+        _save_cli_report(args.report, summary)
+    return 0
+
+
 def _run_cli_conversion(args: argparse.Namespace) -> int:
     """헤드리스 CLI 일괄 변환 실행 (GUI 워커와 같은 작업 실행기 사용)."""
     from .constants import CONVERTER_RECYCLE_BATCH_COUNT, MAX_RETRY_COUNT
@@ -416,11 +463,13 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
 
     retry_count = max(0, min(MAX_RETRY_COUNT, int(args.retry)))
     same_location = not bool(args.output)
+    dry_run = bool(getattr(args, "dry_run", False))
     output_path = ""
     if args.output:
         try:
             out_dir = Path(args.output).resolve()
-            out_dir.mkdir(parents=True, exist_ok=True)
+            if not dry_run:
+                out_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             return _cli_error(f"출력 폴더를 만들 수 없습니다: {exc}")
         output_path = str(out_dir)
@@ -439,6 +488,7 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
             backup_enabled=not args.no_backup,
             retry_count=retry_count,
             pdf_export_mode=args.pdf_export_mode,
+            allow_missing_output=dry_run,
         )
     except ValueError as exc:
         return _cli_error(str(exc))
@@ -459,6 +509,9 @@ def _run_cli_conversion(args: argparse.Namespace) -> int:
         plan.warnings.append(
             f"원본 한글 문서 보호: {protected}개는 덮어쓰지 않고 새 이름으로 저장합니다."
         )
+
+    if dry_run:
+        return _run_cli_dry_run(args, plan, started=started)
 
     tasks = plan.tasks
     print(f"=== HwpMate v{VERSION} CLI 일괄 변환 ===")
@@ -726,6 +779,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if state == "ready" else 1
 
     if args.input:
+        if getattr(args, "dry_run", False):
+            if args.timeout:
+                # ISSUE-004: dry-run은 감독 자식을 띄우지 않으므로 제한 미적용을 알린다.
+                print("[안내] --dry-run에서는 --timeout을 적용하지 않습니다.")
+            return _run_cli_conversion(args)
         if args.timeout:
             return _run_timed_cli(args, supplied_args)
         return _run_cli_conversion(args)

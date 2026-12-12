@@ -68,6 +68,8 @@
 | `JOB_STORAGE_ERROR` | 제출 기록 저장 실패. 저장소를 복구한 뒤 같은 멱등 키로 다시 제출 가능 |
 | `IDEMPOTENCY_CONFLICT` | 같은 key로 다른 계획 제출 |
 | `REPORT_MISSING` | CLI 보고서 미생성·손상 (성공으로 보정 금지) |
+| `REPORT_MISMATCH` | CLI 보고서가 요청 입력·포맷·건수와 불일치 (해당 입력은 실패로 기록, 집계 제외) |
+| `CLI_EXIT_MISMATCH` | CLI 비정상 종료인데 집계된 성공·실패가 없음 (종료 코드와 집계가 모두 비정상이면 거짓 성공으로 두지 않음) |
 | `OUTPUT_VALIDATION_FAILED` | 산출물 검증 불통과 |
 | `CANCELLATION_UNSUPPORTED_WHILE_RUNNING` | 실행 중 취소 불가 |
 | `TIMEOUT` / `INTERRUPTED` / `INTERNAL` | 제한 시간(일부 성공 후 발생 시 `partially_failed`)·큐 만료·재시작 중단·내부 오류 |

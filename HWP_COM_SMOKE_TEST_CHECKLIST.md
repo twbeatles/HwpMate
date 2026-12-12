@@ -100,6 +100,10 @@ python tools/hwp_com_smoke.py --input (Join-Path $qaInput 'sample.hwpx') --forma
 - [ ] HWP -> DOCX 1건이 성공한다.
 - [ ] HWPX -> HWP 1건이 성공한다.
 - [ ] HWP -> HWPX 1건이 성공한다.
+- [ ] DOCX·RTF·ODT·TXT: 기존 출력이 있는 상태에서 모의 부분 쓰기 후 실패를 재현하면 기존 바이트가 보존된다 (E1 스테이징 반영).
+- [ ] DOCX·RTF 호환 옵션 양쪽(`--try-savesametime`·`--no-try-savesametime`)에서 저장 순서와 출력 갱신 검사를 확인한다.
+- [ ] ODT·TXT: 합성 텍스트 저장이 성공하고 빈 결과·무출력 실패 시 기존 결과가 유지된다.
+- [ ] 덮어쓰기 미허용 + 기존 출력 조건에서 실패 후 한글 세션에 열린 문서가 남지 않는지 확인한다 (ISSUE-001 회귀).
 
 ## 한컴 업데이트 이후 HWP ↔ HWPX 저장 회귀 검증
 

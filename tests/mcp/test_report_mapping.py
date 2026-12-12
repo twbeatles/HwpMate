@@ -6,7 +6,11 @@ from pathlib import Path
 import pytest
 
 from hwpmate.mcp.errors import McpError
-from hwpmate.mcp.report_reader import classify_job, read_cli_report
+from hwpmate.mcp.report_reader import (
+    check_step_report,
+    classify_job,
+    read_cli_report,
+)
 
 
 def _report(
@@ -120,3 +124,73 @@ def test_classify_matrix() -> None:
     assert classify_job(0, overall(0, 0, canceled=1))[0] == "canceled"
     # 종료 코드만으로 성공을 선언하지 않는다.
     assert classify_job(0, overall(0, 1))[0] == "failed"
+
+
+def _step_report(
+    tmp_path: Path,
+    *,
+    input_name: str = "a.hwp",
+    format_type: str = "PDF",
+    success: int = 1,
+    failed: int = 0,
+    canceled: int = 0,
+    skipped: int = 0,
+    status: str = "성공",
+    extra_tasks: int = 0,
+) -> dict:
+    report_path = _report(
+        tmp_path,
+        success=success,
+        failed=failed,
+        canceled=canceled,
+        skipped=skipped,
+    )
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["summary"]["format_type"] = format_type
+    for task in payload["tasks"]:
+        task["input_file"] = input_name
+        if status != "성공":
+            task["status"] = status
+    for _ in range(extra_tasks):
+        payload["tasks"].append(dict(payload["tasks"][0]))
+    return {
+        "summary": payload["summary"],
+        "warnings": payload["summary"].get("warnings", []),
+        "items": [
+            {
+                "input": task["input_file"],
+                "outputs": list(task.get("created_files", [])),
+                "status": task.get("status", ""),
+                "detail": task.get("detail", ""),
+                "retry_count": task.get("retry_count", 0),
+            }
+            for task in payload["tasks"]
+        ],
+    }
+
+
+def test_check_step_report_accepts_matching_report(tmp_path: Path) -> None:
+    report = _step_report(tmp_path)
+    assert (
+        check_step_report(report, expected_input="a.hwp", expected_format="PDF")
+        is None
+    )
+
+
+def test_check_step_report_rejects_mismatches(tmp_path: Path) -> None:
+    expected = {"expected_input": "a.hwp", "expected_format": "PDF"}
+    assert check_step_report(
+        _step_report(tmp_path, input_name="other.hwp"), **expected
+    ) is not None
+    assert check_step_report(
+        _step_report(tmp_path, format_type="TXT"), **expected
+    ) is not None
+    assert check_step_report(
+        _step_report(tmp_path, extra_tasks=1), **expected
+    ) is not None
+    assert check_step_report(
+        _step_report(tmp_path, success=0, failed=0), **expected
+    ) is not None
+    assert check_step_report(
+        _step_report(tmp_path, status="완료됨"), **expected
+    ) is not None

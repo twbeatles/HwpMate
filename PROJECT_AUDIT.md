@@ -177,3 +177,169 @@ Windows 11 x64, 일반 권한, 한글 2022 `12.0.0.4645`에서 합성 입력으�
 GUI와 CLI 공통 실행 경로에서 문서를 여는 중 같은 이름의 출력이 생기면 HWP와 HWPX가 이를 덮어쓰는 문제를 모의 COM으로 재현했다. 각 시도를 임시 경로에 격리하고 검증된 파일을 빈 경로에만 반영하도록 수정했다. MCP도 변환기와 같은 HWP 5·HWPX 구조 검사를 적용한다. [저장 구현](hwpmate/services/hwp_converter/converter.py) · [공통 검사](hwpmate/services/artifact_policy.py)
 
 한글 2022·2024 COM 워크플로에 `GetTextFile` 강제 복구 및 재개방과 DOCX·RTF 호환 옵션 비교를 추가했다. [검증 절차](HWP_COM_SMOKE_TEST_CHECKLIST.md)
+
+### 후속 감사 (2026-12-12) — E1·E2·E3·E4·E7 신규 기능 중심
+
+이번 감사는 제품 코드를 수정하지 않고 보고서만 작성한다. 대상은 `main`(`eeb48b8`, 소스 `v9.2.7`) 위의 미커밋 E1·E2·E3·E4·E7 변경이다. E5/E6/E8은 이번 범위에 구현되지 않아 감사 대상에서 제외한다.
+
+## 1. Executive Summary
+
+| 항목 | 판정 |
+| --- | --- |
+| 전체 상태 | 조건부 양호 — 신규 기능의 정상 경로는 회귀 테스트로 보호되나, 문서 닫기 누락 1건(Medium)을 먼저 수정해야 한다 |
+| 데이터 손상 가능성 | 낮음 — E1 스테이징은 실패 방향으로 안전하게 동작하고, 재현된 모든 실패에서 기존 출력·원본 바이트가 보존됐다 |
+| 확인된 문제 | 4건 (Medium 1, Low 3) |
+| 가능성 높은 문제 | 2건 (Medium 1, Low 1) |
+| 추측성 제외 | TXT 인코딩 우려 등 5건은 근거 검토 후 기각하고 Findings에 반증으로 기록했다 |
+
+**실제로 먼저 다룰 문제**: [ISSUE-001] 덮어쓰기 거부 시 문서 미종료, [ISSUE-003] 단일 형식 스테이징 경로 길이 미반영, E1 실기 검증(DOCX·RTF 호환 옵션 양쪽, ODT·TXT 열기).
+
+## 2. Project Understanding
+
+HwpMate는 설치된 한글 COM으로 HWP/HWPX를 일괄 변환한다. GUI(`MainWindow`+컨트롤러+worker), CLI(`app.main`→`_run_cli_conversion`), MCP(`stdio`→`preview`→승인→`JobManager`→파일별 CLI 자식)가 `TaskPlanner`와 `task_runner`/`HWPConverter`를 공유한다. 이번 변경은 네 형식의 직접 저장을 스테이징 반영으로 바꾸고(E1), MCP 집계에 종료 코드와 리포트 대조를 넣고(E2), CLI 읽기 전용 계획(E3)과 GUI 상태 필터·조치 연결(E4), 합성 배치 계측 하네스(E7)를 추가했다. 저장 방식은 JSONL 체크포인트·JSON 작업 기록·원본 백업 폴더이며, 외부 의존성은 한컴오피스 한글 COM, pywin32, PySide6, 보고서 서명의 cryptography다.
+
+## 3. Audit Coverage & Limitations
+
+- 확인한 모듈: `hwp_converter/converter.py`(E1 분기·`_try_saveas`·검증), `task_runner.py`(덮어쓰기 전달), `task_planner.py`(`allow_missing_output`·출력 경고), `mcp/jobs.py`·`report_reader.py`·`validator.py`(E2), `app.py`(E3), `ui/dialogs/preflight.py`·`result.py`·`main_window_controllers/conversion/controller.py`(E4), `tools/hwp_bench.py`(E7), `tests/mcp/fake_cli.py`와 신규 테스트 4종.
+- 분석 도구: CodeGraph MCP는 이 세션에 도구가 없어 사용하지 못했다. 대신 `muse.search` 기반 호출·분기 추적, 직접 소스 열람, 전체 테스트·정적 검사, 아래 재현 프로브로 교차 검증했다.
+- 수행한 테스트: 기본 `pytest` **474개 통과·1개 건너뜀**, `pyright` **오류 0건**, 변경 파일 `ruff` 통과, 금지 패턴 테스트(`test_forbidden_patterns.py`: `Clear(option=1)`·`PrintToPDFEx` 한정·`taskkill /PID`·소유 PID 판정) 통과.
+- 재현 프로브(저장소 밖, `$env:TEMP`): `audit_probe_e1_close.py`(가짜 COM으로 E1 거부 경로 실행), `audit_probe_e3_dryrun.py`(중복 stem 계획 일치·`--timeout` 경로), 동일 stem 충돌·`allow_missing_output`·`--dry-run --timeout` 인라인 확인.
+- 미확인 영역: 실제 한글 COM(스테이징 경로·호환 창·장기 배치), 관리자 GUI 오프스크린 외 동작, PyInstaller 빌드·릴리스 교체, 2022·2024 한글 빌드별 SaveAs 실측. E7 하네스는 앱 측 오버헤드만 측정하고 COM 실측은 `tools/hwp_com_smoke.py` 영역으로 남긴다.
+
+## 4. Findings
+
+### [ISSUE-001] 단일 형식 덮어쓰기 거부 경로가 열린 문서를 닫지 않는다
+
+- 위치: [converter.py](hwpmate/services/hwp_converter/converter.py#L741) `_convert_file_impl` 단일 형식 스테이징 분기 (`previous_single` 검사 후 `return False`)
+- 심각도 및 우선순위: Medium · 즉시 수정
+- 신뢰도: Confirmed
+- 문제 및 발생 조건: `overwrite=False`인데 실행 시점에 출력이 존재하면 `Open` 성공 **이후** 분기에서 `Clear(option=1)` 없이 반환한다. 계획 단계 이름 변경을 피한 TOCTOU나 변환기 직접 호출에서 발생한다.
+- 실제 영향: 한글 세션에 문서가 열린 채 남는다. 같은 변환기를 재사용하는 다음 작업의 `Open` 동작에 간섭할 수 있다(후자는 실기 미확인).
+- 코드·테스트 근거: 프로브 `audit_probe_e1_close.py` — `open_calls=1`, `save_calls=0`, `clear_calls=[]`, 기존 출력 바이트 보존. 반환은 `(False, '출력 경로에 이미 파일이 있습니다: a.docx')`로 정상이다.
+- 반증 검토 및 보호 장치: HWP/HWPX([converter.py](hwpmate/services/hwp_converter/converter.py#L434))·PDF([converter.py](hwpmate/services/hwp_converter/converter.py#L436)) 검사는 `Open` 이전이라 무영향이다. 기존 출력·원본은 보존되며 실패 정리는 정상 동작한다.
+- 호출 관계 및 영향 범위: [task_runner.py](hwpmate/workers/conversion_worker/task_runner.py#L179) `set_single_overwrite` → `convert_file` → 같은 `converter`로 다음 `execute_task` 계속. GUI·CLI 공통 경로에 영향한다.
+- 권장 수정 방향: 해당 `return` 직전에 `hwp.Clear(option=1)`를 best-effort로 호출한다 ([AGENTS.md](AGENTS.md) 문서 종료 규칙과 일치).
+- 회귀 테스트: 가짜 COM + 기존 출력 + `overwrite=False` → 실패 반환, `clear_calls==[1]`, 출력 바이트·원본 유지.
+
+### [ISSUE-002] 미존재 출력 폴더 경고가 작업마다 중복된다
+
+- 위치: [task_planner.py](hwpmate/services/task_planner.py#L120) 폴더 분기, [task_planner.py](hwpmate/services/task_planner.py#L191) 파일 분기 (`allow_missing_output` 경고)
+- 심각도 및 우선순위: Low · 즉시 수정
+- 신뢰도: Confirmed
+- 문제 및 발생 조건: 존재 검사가 작업 루프 안에 있어 `allow_missing_output=True`(dry-run)에서는 작업 수만큼 동일 경고가 쌓인다. 2건 계획 프로브에서 동일 경고 2건을 확인했다.
+- 실제 영향: 콘솔·계획 JSON 경고가 중복된다. 기능·판정에는 영향이 없다.
+- 코드·테스트 근거: 동일 stem 충돌 인라인 프로브 `warnings`에 같은 문구 2건. 기존에는 첫 작업에서 `ValueError`로 중단돼 중복이 드러나지 않았다.
+- 반증 검토 및 보호 장치: 경고 내용은 정확하고 실행 경로(폴더 자동 생성)와 일치한다.
+- 호출 관계 및 영향 범위: `build_tasks` → `_run_cli_dry_run` 표시·`ConversionSummary.warnings`. GUI/실행 경로는 `allow_missing_output=False` 기본값이라 무영향이다.
+- 권장 수정 방향: 폴더당 1회(또는 계획당 1회)만 경고한다.
+- 회귀 테스트: 2건 dry-run 계획 → 해당 경고 1건, `out` 미생성 유지.
+
+### [ISSUE-003] 단일 형식 스테이징 경로 길이가 사전 점검 추정에 빠져 있다
+
+- 위치: [task_planner.py](hwpmate/services/task_planner.py) `_append_output_warnings`의 `staging_relative`(PDF/HWP/HWPX만), E1 스테이징 분기 [converter.py](hwpmate/services/hwp_converter/converter.py#L740)
+- 심각도 및 우선순위: Medium · 안정성 개선
+- 신뢰도: Likely
+- 문제 및 발생 조건: E1은 최종 경로보다 임시 dir명과 `staged` 접두사분 긴 경로에 저장한다. 최종 240~260자 경로가 사전 점검의 임시 경로 경고를 통과하고 스테이징 쓰기에서만 실패할 수 있다.
+- 실제 영향: 변환 실패(안전 방향, 기존 파일은 보존). 데이터 손실은 없다.
+- 코드·테스트 근거: `staging_relative`에 DOCX·RTF·ODT·TXT 항목 없음(코드 대조). 스냅샷은 크기·`mtime_ns`·`ctime_ns` 비교라 길이 자체는 탐지하지 않는다.
+- 반증 검토 및 보호 장치: 240자 경고 임계와 확장 경로 재시도가 대부분을 흡수한다. 실패해도 기존 출력은 스테이징 덕분에 보존된다.
+- 호출 관계 및 영향 범위: `build_tasks` 경고 → `_run_cli_dry_run`/GUI 사전 점검 표시 → `HWPConverter` 단일 형식 분기.
+- 권장 수정 방향: `staging_relative`에 단일 형식 추정(예: `staged`+접미사)을 추가한다.
+- 회귀 테스트: 250자 합성 경로 배치 dry-run → 경고 존재, 실기에서 변환 성공.
+
+### [ISSUE-004] `--dry-run --timeout` 조합이 시간 제한 감독을 조용히 우회한다
+
+- 위치: [app.py](hwpmate/app.py#L778) `main` 분기 (`dry_run` 우선 반환)
+- 심각도 및 우선순위: Low · 안정성 개선
+- 신뢰도: Confirmed
+- 문제 및 발생 조건: 두 옵션을 함께 주면 `_run_timed_cli`가 실행되지 않고 안내도 없다. 프로브 B2에서 감독 호출 0회를 확인했다.
+- 실제 영향: dry-run은 수 초 내 종료라 실질 위험은 없으나, 사용자가 걸었다고 믿는 제한이 없다는 점이 표시되지 않는다.
+- 코드·테스트 근거: 프로브 B2 `ret=0`, `timed_calls=0`, 출력에 timeout 언급 없음.
+- 반증 검토 및 보호 장치: 우회 자체는 의도된 설계(dry-run은 COM·장시간 작업을 하지 않는다)이며 기능 오동작은 없다.
+- 호출 관계 및 영향 범위: `main` → `_run_cli_conversion` dry-run 분기. 실행 경로와 무관하다.
+- 권장 수정 방향: 안내 한 줄을 출력하거나 조합을 거부한다.
+- 회귀 테스트: `--dry-run --timeout 5` 실행 → 안내 문구 존재, 감독 미호출.
+
+### [ISSUE-005] 종료 충돌 경로가 미검증 CLI 경고를 그대로 집계한다
+
+- 위치: [jobs.py](hwpmate/mcp/jobs.py#L588) `REPORT_MISMATCH` 분기 이후·충돌 분기의 `record.warnings.extend`
+- 심각도 및 우선순위: Low · 안정성 개선
+- 신뢰도: Likely
+- 문제 및 발생 조건: 종료 코드와 성공 리포트가 충돌해도 리포트의 `warnings`를 그대로 작업 기록에 붙인다. 거짓·오류 CLI가 경고 문구를 주입할 수 있다.
+- 실제 영향: 작업 상태·경고 표시 오염. MCP CLI는 허용 경로의 신뢰 실행이라 전제는 유지된다.
+- 코드·테스트 근거: `_append_failure` 뒤 `warnings.extend(report.get("warnings", []))` 순서(코드 대조). 불일치 분기는 집계 전에 `continue`라 여기가 유일한 유입점이다.
+- 반증 검토 및 보호 장치: 경고는 표시용이며 판정·검증에 쓰이지 않는다. `validate_job_outputs`는 실제 파일로만 판정한다.
+- 호출 관계 및 영향 범위: `_execute` → 작업 기록 → `get_job_status`·`get_job_result` 표시.
+- 권장 수정 방향: 충돌 기록 시 해당 리포트 경고는 제외하거나 출처 접두를 붙인다.
+- 회귀 테스트: 경고 포함 exit1success 리포트 → 기록에 해당 CLI 경고 없음, 성공 행·실패 항목은 유지.
+
+### [ISSUE-006] 재시도 확인 문구가 출력 설정을 과다 주장한다
+
+- 위치: [result.py](hwpmate/ui/dialogs/result.py#L244) `_retry_confirm_text`의 "(현재 화면의 설정 적용)"
+- 심각도 및 우선순위: Low · 즉시 수정
+- 신뢰도: Confirmed
+- 문제 및 발생 조건: 재시도는 이전 출력 경로를 그대로 쓰고 현재 출력 폴더 설정을 적용하지 않는 것이 설계다([controller.py](hwpmate/ui/main_window_controllers/conversion/controller.py#L793) `output_policy_note`). 문구는 설정 전반이 적용되는 듯 읽힌다.
+- 실제 영향: 출력 폴더를 바꾼 뒤 재시도하면 안내와 달리 이전 위치에 쓴다(실행은 설계대로이며 사전 점검에 다시 표시된다).
+- 코드·테스트 근거: 확인 문구와 `output_policy_note` 문구 대조. 표시 경로와 실제 재사용 경로는 일치한다.
+- 반증 검토 및 보호 장치: 재시도 직후 사전 점검이 최종 경로를 다시 보여주므로 오인정 가능성은 낮다.
+- 호출 관계 및 영향 범위: `ResultDialog._retry_failed` → `retry_failed_tasks` → 사전 점검 다이얼로그.
+- 권장 수정 방향: "재시도 횟수·백업 등 현재 화면 설정 적용, 출력 위치는 이전 경로 유지" 취지로 문구를 정정한다.
+- 회귀 테스트: 문구 스냅샷 + 표시 20건 경로와 전달 `failed` 목록 일치(후자는 기존 테스트 존재).
+
+**기각한 가설(반증 포함)**: TXT 인코딩 우려 — 동일 볼륨 임시 경로라 파일시스템·인코딩이 달라지지 않는다. E3 중복 stem 불일치 우려 — 프로브에서 `dup (1).pdf` 조정과 경고가 계획에 그대로 반영됨을 확인했다. E3 타임아웃 우회 우려 — 우회는 의도된 분기이며 문제는 안내 부재([ISSUE-004])뿐이다. E2 busy·timeout·COM 불가 경로 변경 우려 — 조기 분기가 `first_nonzero_returncode` 설정보다 앞서 기존 판정을 유지한다. HWP/PDF 덮어쓰기 검사 우려 — `Open` 이전 검사라 [ISSUE-001]과 무관하다.
+
+## 5. Potential Functional Gaps
+
+- **확인된 공백 G-1**: E3 계획 JSON이 stdout이 아니라 `--report` 파일로 나간다(개선 계획서 문구와 다름). 의도적 단순화이며 `--help`·README에 명시돼 있다. 파이프 연결 자동화가 필요하면 stdout 옵션을 추가한다.
+- **확인된 공백 G-2**: E2 `CLI_EXIT_MISMATCH` 분기(종료 비정상 + 집계 0건)는 정상·거짓 CLI로 도달할 수 없어 테스트가 없다. 방어 분기로 유지하되 단위 수준에서 직접 호출하는 테스트가 필요하다.
+- **가능성 높은 공백 G-3**: E7 하네스는 앱 측 단계만 측정한다. COM 열기·저장·재연결 실비용, 타 한글 세션 공존, 200건 초과 부하는 실기 러너에서만 보인다.
+- **검증 필요 가설 G-4**: 한글이 단일 형식 저장 시 요청 경로 외 부산물을 남기는지 실기로 확인하지 못했다. 남긴다면 임시 dir 정리가 함께 치우므로 무해할 가능성이 크다.
+- 범위 외(결정됨): E5 이름 있는 프리셋, E6 GUI 재개, E8 MCP 배치 세션 재사용은 미구현이다.
+
+## 6. Documentation Mismatches
+
+- D-1: G-1과 동일 — 계획서 "stdout JSON" 문구와 구현(`--report` 파일) 차이. 문서는 구현 기준으로 정리돼 있으므로 사용상 혼선은 없다.
+- D-2: [HWP_COM_SMOKE_TEST_CHECKLIST.md](HWP_COM_SMOKE_TEST_CHECKLIST.md)에 E1 실기 항목(DOCX·RTF 호환 옵션 양쪽, ODT·TXT 열기·합성 텍스트 보존, 부분 쓰기 후 기존 결과 보존)이 명시적 행으로 없다. E7 정착 전에 추가한다.
+- D-3: 그 외 불일치 없음. README Q1(보안 모듈 표현)·Q2(권한 구분), [MCP_SECURITY.md](docs/MCP_SECURITY.md) 오류 코드 2종, 과거 설계 문서 2건의 현행 링크를 코드와 대조했고 어긋난 서술을 찾지 못했다.
+
+## 7. Recommended Fix Plan
+
+| 순서 | 내용 | 의존·난이도 |
+| --- | --- | --- |
+| 즉시 1 | [ISSUE-001] 거부 반환 전 `Clear(option=1)` | 없음 · 쉬움(가짜 COM 테스트 포함) |
+| 즉시 2 | [ISSUE-002] 미존재 폴더 경고 1회화 | 없음 · 쉬움 |
+| 즉시 3 | [ISSUE-006] 재시도 확인 문구 정정 | 없음 · 쉬움 |
+| 안정성 1 | [ISSUE-003] 단일 형식 스테이징 길이 추정 추가 | 즉시 1 뒤 · 쉬움 |
+| 안정성 2 | [ISSUE-004] `--dry-run --timeout` 안내 또는 거부 | 없음 · 쉬움 |
+| 안정성 3 | [ISSUE-005] 충돌 리포트 경고 제외·출처 표시 | 없음 · 쉬움 |
+| 안정성 4 | G-2·다이얼로그 `_retry_failed`·E4 대량 목록 테스트 보강 | 없음 · 보통 |
+| 구조 1 | E1·E2 실기 검증 정착(D-2 체크리스트 반영, 2022·2024) | 환경 의존 · 어려움 |
+
+## 8. Test Recommendations
+
+- 단위: [ISSUE-001] Clear 회귀, [ISSUE-002] 경고 1건, `check_step_report` 5종 불일치(이미 존재), `CLI_EXIT_MISMATCH` 직접 호출, `_retry_confirm_text` 문구 스냅샷.
+- 통합: 가짜 CLI 실subprocess 8종(이미 존재: exit1·행 누락·오입력·오포맷·수형·성공·혼합·busy/timeout), `nooutputs` 검증 실패(이미 존재), `_retry_failed` 확인 대화상자 모의(`QMessageBox.question` 패치).
+- E2E: 합성 배치 GUI·CLI·MCP 실행에서 성공·실패·건너뜀·취소 합계와 리포트 경로·크기 대조(이미 회귀 존재, 실기 미실시).
+- 동시성: MCP 단일 실행·외부 잠금 경합(이미 존재), dry-run 중 출력 폴더 생성 경합(계획은 읽기 전용이라 영향 없음 — 1건 추가 권장).
+- 플랫폼별: 한글 2022·2024 × DOCX·RTF 호환 옵션 × ODT·TXT, 관리자 GUI와 일반 권한 소스 CLI, 별도 볼륨 스테이징. E7 하네스는 `--sizes 1,50,200 --drop-after N` 기준선을 릴리스마다 보관한다.
+
+## 9. Final Assessment
+
+| 평가 항목 | 판정 | 근거 |
+| --- | --- | --- |
+| 기능 정확성 | 양호(조건부) | 정상·충돌·실패 경로 474개 테스트 통과. [ISSUE-001] 한 건이 열린 문서 정리를 놓친다 |
+| 안정성 | 양호 | 잠금·재연결·시간 제한·취소 경로가 유지되고 E2가 거짓 성공을 막는다. 장시간 실기 검증만 남았다 |
+| 데이터 무결성 | 양호 | 스테이징·스냅샷·검증·실패 정리로 기존 출력과 원본이 보존됨을 재현·확인했다 |
+| 오류 복구 | 양호 | 집계 불변식(건수 합계=행 수)이 충돌·불일치 주입 후에도 유지된다 |
+| 호환성 | 제한적 확인 | Windows·PySide6 오프스크린·CP949 경로를 확인했다. 한글 빌드·권한·볼륨 실측은 미실시 |
+| 테스트 신뢰도 | 양호 | 신규 26개 포함 전수 통과, 정적 검사 0건. 실기·다이얼로그 상호작용 일부는 간접 검증이다 |
+
+**가장 먼저 수정할 문제 3개**
+
+1. [ISSUE-001] — 열린 문서 미종료는 매 실행에 남아 다음 작업에 간섭할 수 있는 유일한 Medium 확인 건이다.
+2. [ISSUE-003] — 경로 길이 가드 공백은 E1 스테이징이 새로 만든 실패 조건이라 사전 점검과 함께 닫아야 한다.
+3. E1 실기 검증 착수(D-2 반영) — 모의로 증명한 보존이 실제 한글에서도 성립하는지 확인해야 E1 출시 전제가 충족된다.
+
+### 후속 구현 (2026-12-12) — 감사 지적 반영
+
+위 6건을 모두 수정하고 감사 권장 테스트·문서를 반영했다. [ISSUE-001] 거부 반환 전 `Clear(option=1)` 추가, [ISSUE-002] 미존재 폴더 경고 1회화, [ISSUE-003] 단일 형식 스테이징 길이 추정 추가, [ISSUE-004] `--dry-run --timeout` 안내, [ISSUE-005] 충돌 리포트 경고 제외, [ISSUE-006] 재시도 문구 정정. G-1 `--report -` stdout JSON, G-2 `CLI_EXIT_MISMATCH` 실subprocess 테스트, 재시도 대화상자 확인·취소 테스트, 기존 출력 경합 dry-run 테스트를 추가하고, 스모크 체크리스트에 E1 실기 4행을 넣었다. 기본 `pytest` **482개 통과·1개 건너뜀**, `pyright` **오류 0건**, `ruff` 통과. 남은 실기 검증(E1 DOCX·RTF·ODT·TXT, COM 실측)은 전용 러너 절차로 남는다.

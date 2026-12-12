@@ -166,7 +166,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='HWP변환기_v9.2.7',
+    name='HWP변환기_v9.2.8',
 
     debug=False,
     bootloader_ignore_signals=False,

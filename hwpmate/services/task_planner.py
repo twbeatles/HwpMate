@@ -48,6 +48,7 @@ class TaskPlanner:
         folder_file_paths: Sequence[str] | None = None,
         folder_scan_warning: str = "",
         auto_continue_compat_dialog: bool = True,
+        allow_missing_output: bool = False,
     ) -> PlannedConversion:
         tasks: list[ConversionTask] = []
         skipped_tasks: list[ConversionTask] = []
@@ -116,9 +117,16 @@ class TaskPlanner:
                         raise ValueError("출력 폴더를 선택하세요.")
                     output_folder = Path(output_folder_text)
                     if not output_folder.exists():
-                        raise ValueError(
-                            f"출력 폴더가 존재하지 않습니다: {output_folder}"
+                        if not allow_missing_output:
+                            raise ValueError(
+                                f"출력 폴더가 존재하지 않습니다: {output_folder}"
+                            )
+                        # ISSUE-002: 작업 루프 안이라 폴더당 1회만 경고한다.
+                        missing_note = (
+                            f"출력 폴더가 없습니다(실행 시 생성): {output_folder}"
                         )
+                        if missing_note not in warnings:
+                            warnings.append(missing_note)
 
                     try:
                         rel_path = input_file.relative_to(folder)
@@ -183,7 +191,14 @@ class TaskPlanner:
                     raise ValueError("출력 폴더를 선택하세요.")
                 output_folder = Path(output_folder_text)
                 if not output_folder.exists():
-                    raise ValueError(f"출력 폴더가 존재하지 않습니다: {output_folder}")
+                    if not allow_missing_output:
+                        raise ValueError(f"출력 폴더가 존재하지 않습니다: {output_folder}")
+                    # ISSUE-002: 작업 루프 안이라 폴더당 1회만 경고한다.
+                    missing_note = (
+                        f"출력 폴더가 없습니다(실행 시 생성): {output_folder}"
+                    )
+                    if missing_note not in warnings:
+                        warnings.append(missing_note)
                 output_file = output_folder / (input_file.stem + output_ext)
 
             tasks.append(ConversionTask(input_file=input_file, output_file=output_file))
@@ -323,6 +338,13 @@ class TaskPlanner:
             "HWP": Path(".get-text-file"),
             "HWPX": Path("0", "o.hwpx"),
         }.get(format_type)
+        if staging_relative is None:
+            # ISSUE-003: 단일 파일 형식도 같은 볼륨 임시 위치에 스테이징하므로
+            # 길이 추정에 포함한다 (실제 임시 파일명: staged+확장자).
+            spec = FORMAT_TYPES.get(format_type)
+            single_ext = spec.ext if spec is not None else ""
+            if single_ext:
+                staging_relative = Path(f"staged{single_ext}")
         if staging_relative is not None:
             count = sum(
                 is_path_length_risky(task.output_file.parent / (COM_STAGING_PREFIX + "00000000") / staging_relative)

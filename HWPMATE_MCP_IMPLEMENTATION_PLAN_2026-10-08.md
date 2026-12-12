@@ -6,6 +6,8 @@
 > **분석 기준 커밋:** [`542bfa42838697d9c0a666ce1f4b8a4f1fb7833f`](https://github.com/twbeatles/HwpMate/tree/542bfa42838697d9c0a666ce1f4b8a4f1fb7833f)  
 > **확인 버전:** README 및 `hwpmate/constants.py` 표기 **v9.1.2**  
 > **문서 목적:** 이미 작동하는 HWP/HWPX 일괄 변환 GUI·CLI를 보존하면서, Codex·Claude Code 등 에이전트가 명시적 권한 하에 변환 작업을 계획·요청·추적·결과 검증할 수 있는 로컬 MCP 서버를 추가한다.
+>
+> **현행 안내 (2026-12-12):** 이 문서는 설계 당시의 기록이며, MCP 서버는 구현되어 `hwpmate/mcp/`에 있다. 사용법은 [docs/MCP.md](docs/MCP.md), [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md), [docs/MCP_SECURITY.md](docs/MCP_SECURITY.md), [docs/MCP_CLIENT_SETUP.md](docs/MCP_CLIENT_SETUP.md)를 따른다.
 
 ## 0. 에이전트 최상위 구현 지침
 

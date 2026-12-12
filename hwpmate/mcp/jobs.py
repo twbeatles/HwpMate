@@ -24,7 +24,7 @@ from .config import McpConfig
 from .errors import McpError
 from .logging_utils import setup_stderr_logging
 from .planner_adapter import PlanRecord, require_unchanged_input
-from .report_reader import classify_job, read_cli_report
+from .report_reader import check_step_report, classify_job, read_cli_report
 from .runner import (
     build_cli_argv,
     cleanup_owned_hwp_processes,
@@ -507,6 +507,7 @@ class JobManager:
         busy_seen = False
         com_unavailable_seen = False
         stale_seen = False
+        first_nonzero_returncode: int | None = None
         for index, input_file in enumerate(record.inputs):
             try:
                 # 계획 이후 경로가 reparse point 등으로 바뀌었는지 실행 직전에 다시 확인한다.
@@ -566,6 +567,8 @@ class JobManager:
                     "외부 HwpMate 실행 중 (BUSY_EXTERNAL_INSTANCE)",
                 )
                 break
+            if run.returncode != 0 and first_nonzero_returncode is None:
+                first_nonzero_returncode = run.returncode
             try:
                 report = read_cli_report(report_path)
             except McpError:
@@ -575,6 +578,16 @@ class JobManager:
                     f"REPORT_MISSING (CLI 종료 코드 {run.returncode})",
                 )
                 continue
+            mismatch = check_step_report(
+                report, expected_input=input_file, expected_format=record.format
+            )
+            if mismatch is not None:
+                self._append_failure(
+                    record,
+                    input_file,
+                    f"REPORT_MISMATCH ({mismatch}; CLI 종료 코드 {run.returncode})",
+                )
+                continue
             for item in report["items"]:
                 record.items.append(item)
             summary = report["summary"]
@@ -582,7 +595,24 @@ class JobManager:
             record.failed_count += int(summary.get("failed_count", 0) or 0)
             record.skipped_count += int(summary.get("skipped_count", 0) or 0)
             record.canceled_count += int(summary.get("canceled_count", 0) or 0)
-            record.warnings.extend(report.get("warnings", []))
+            exit_conflict = (
+                run.returncode != 0
+                and int(summary.get("success_count", 0) or 0) > 0
+                and int(summary.get("failed_count", 0) or 0) == 0
+                and int(summary.get("canceled_count", 0) or 0) == 0
+            )
+            if exit_conflict:
+                # 비정상 종료와 성공 리포트가 충돌하면 실행 오류로 기록한다.
+                # 집계된 성공 행은 산출물 검증에서 실제 파일로 확인한다.
+                self._append_failure(
+                    record,
+                    input_file,
+                    f"CLI 비정상 종료(코드 {run.returncode})에도 성공 리포트가 "
+                    "반환되어 실패로 기록합니다",
+                )
+            else:
+                # ISSUE-005: 충돌한 리포트의 경고는 미검증이므로 집계하지 않는다.
+                record.warnings.extend(report.get("warnings", []))
             self._persist(record)
         record.finished_at = _utcnow_iso()
         if busy_seen:
@@ -611,10 +641,24 @@ class JobManager:
                     "canceled_count": record.canceled_count,
                 }
             }
-            state, _ = classify_job(0, overall)
+            state, _ = classify_job(first_nonzero_returncode or 0, overall)
             record.state = state
             if state in ("failed", "partially_failed"):
-                if stale_seen:
+                if (
+                    first_nonzero_returncode is not None
+                    and record.success_count == 0
+                    and record.failed_count == 0
+                    and record.canceled_count == 0
+                ):
+                    record.error = {
+                        "code": "CLI_EXIT_MISMATCH",
+                        "message": (
+                            "CLI가 비정상 종료(코드 "
+                            f"{first_nonzero_returncode})했지만 집계된 "
+                            "성공·실패가 없습니다."
+                        ),
+                    }
+                elif stale_seen:
                     record.error = {"code": "PLAN_STALE", "message": "변경된 입력은 실행하지 않았습니다. 다시 preview 후 제출하세요."}
                 elif com_unavailable_seen and record.success_count == 0:
                     record.error = {

@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from hwpmate.constants import HWP_PERMISSION_HINT, PRINT_SETTINGS_NOTICE
 from hwpmate.models import ConversionSummary, ConversionTask, PlannedConversion
 from hwpmate.ui.dialogs import (
     PreflightDialog,
+    ResultDialog,
     write_failed_list,
     write_results_csv,
     write_results_json,
@@ -204,3 +207,136 @@ def test_output_policy_label_prefers_explicit_note() -> None:
     assert plan.output_policy_label == "C:/out2"
     plan.output_policy_note = "이전 변환과 같은 출력 경로"
     assert plan.output_policy_label == "이전 변환과 같은 출력 경로"
+
+
+def test_preflight_filter_counts_reasons_and_paths(qapp, tmp_path: Path) -> None:
+    """E4: 점검 필터 건수가 집계와 일치하고 차단 행에 사유·경로가 보인다."""
+    del qapp
+    good = tmp_path / "good.hwp"
+    good.write_text("x", encoding="utf-8")
+    missing = tmp_path / "missing.hwp"
+    skipped = ConversionTask(
+        tmp_path / "old.pdf",
+        tmp_path / "old.pdf",
+        status="건너뜀",
+        error="이미 PDF 형식입니다.",
+    )
+    plan = PlannedConversion(
+        format_type="PDF",
+        same_location=True,
+        output_path="",
+        tasks=[
+            ConversionTask(good, tmp_path / "good.pdf"),
+            ConversionTask(missing, tmp_path / "missing.pdf"),
+        ],
+        skipped_tasks=[skipped],
+    )
+    dialog = PreflightDialog(plan)
+
+    labels = [dialog._detail_filter.itemText(i) for i in range(dialog._detail_filter.count())]
+    assert labels == ["전체 (3)", "변환 예정 (1)", "건너뜀 (1)", "차단됨 (1)"]
+    assert dialog.filter_task_count("전체") == 3
+    assert dialog.filter_task_count("변환 예정") == 1
+    assert dialog.filter_task_count("건너뜀") == 1
+    assert dialog.filter_task_count("차단됨") == 1
+
+    blocked_text = dialog._build_detail_text(plan, "차단됨")
+    assert "차단됨" in blocked_text
+    assert "입력 파일 없음" in blocked_text
+    assert str(tmp_path / "missing.pdf") in blocked_text
+    ready_text = dialog._build_detail_text(plan, "변환 예정")
+    assert "good.hwp" in ready_text
+    assert "missing.hwp" not in ready_text
+    dialog.close()
+
+
+def test_result_filter_counts_paths_and_retry_guidance(
+    qapp, tmp_path: Path
+) -> None:
+    """E4: 결과 필터 건수·표시 경로·실제 산출물·재시도 안내가 일치한다."""
+    del qapp
+    summary = build_summary(tmp_path)
+    dialog = ResultDialog(summary)
+
+    labels = [dialog._detail_filter.itemText(i) for i in range(dialog._detail_filter.count())]
+    assert labels == ["전체 (4)", "성공 (1)", "실패 (1)", "건너뜀 (1)", "취소됨 (1)"]
+    assert len(dialog._visible_tasks("전체")) == 4
+    assert len(dialog._visible_tasks("성공")) == summary.success_count
+    assert len(dialog._visible_tasks("실패")) == summary.failed_count
+
+    success_task = summary.tasks[0]
+    (tmp_path / "a.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    dialog._detail_filter.setCurrentIndex(1)
+    assert dialog._current_category() == "성공"
+    assert dialog._visible_output_paths() == [str(tmp_path / "a.pdf")]
+    assert dialog._first_visible_artifact() == tmp_path / "a.pdf"
+    assert success_task.output_file.name in dialog._detail_text.toPlainText()
+
+    confirm = dialog._retry_confirm_text(list(summary.failed_tasks))
+    assert str(tmp_path / "b.pdf") in confirm
+    # ISSUE-006: 출력 폴더 설정 미적용이 안내에 그대로 드러난다.
+    assert "출력 위치는 이전 경로 유지" in confirm
+    dialog.close()
+
+
+def test_result_retry_failed_confirms_before_callback(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """재시도 확인 대화상자에서 경로를 보여준 뒤에만 콜백을 호출한다."""
+    del qapp
+    from PySide6.QtWidgets import QMessageBox
+
+    summary = build_summary(tmp_path)
+    dialog = ResultDialog(summary)
+    seen: dict = {}
+
+    def fake_question(*args, **kwargs):
+        seen["text"] = args[2]
+        return QMessageBox.StandardButton.Ok
+
+    monkeypatch.setattr(QMessageBox, "question", fake_question)
+    called: list = []
+    dialog._on_retry_failed = lambda failed: called.append(failed)
+    dialog._retry_failed()
+
+    assert str(tmp_path / "b.pdf") in seen["text"]
+    assert "출력 위치는 이전 경로 유지" in seen["text"]
+    assert len(called) == 1 and len(called[0]) == 1
+    dialog.close()
+
+
+def test_result_retry_failed_cancel_skips_callback(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """확인 취소 시 재시도 콜백을 호출하지 않는다."""
+    del qapp
+    from PySide6.QtWidgets import QMessageBox
+
+    summary = build_summary(tmp_path)
+    dialog = ResultDialog(summary)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Cancel,
+    )
+    called: list = []
+    dialog._on_retry_failed = lambda failed: called.append(failed)
+    dialog._retry_failed()
+
+    assert called == []
+    dialog.close()
+
+
+def test_result_detail_text_caps_large_lists(qapp, tmp_path: Path) -> None:
+    """E4: 대량 목록은 상한까지만 표시하고 생략 규모를 명시한다."""
+    del qapp
+    tasks = [
+        ConversionTask(tmp_path / f"d{i}.hwp", tmp_path / f"d{i}.pdf", status="성공")
+        for i in range(210)
+    ]
+    summary = ConversionSummary(format_type="PDF", tasks=tasks)
+    dialog = ResultDialog(summary)
+    body = dialog._detail_text.toPlainText()
+    assert "생략" in body
+    assert "전체 210개" in body
+    dialog.close()

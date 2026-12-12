@@ -1113,3 +1113,93 @@ def test_html_shared_resource_is_reused_only_when_identical(tmp_path: Path) -> N
     engine = build_converter(FakeHtml(output_content=b"shared"))
     assert engine.convert_file(source, output, "HTML")[0]
     assert set(engine.last_created_files) == {output, asset}
+
+
+@pytest.mark.parametrize(
+    ("format_type", "suffix"),
+    [("DOCX", ".docx"), ("RTF", ".rtf"), ("ODT", ".odt"), ("TXT", ".txt")],
+)
+def test_single_file_format_preserves_existing_output_on_partial_failure(
+    tmp_path: Path, format_type: str, suffix: str
+) -> None:
+    """E1: SaveAs가 부분 데이터를 쓰고 실패해도 기존 결과는 그대로 둔다."""
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / f"a{suffix}"
+    output.write_bytes(b"existing")
+    fake = FakeHwp(
+        save_results=[False] * 12,
+        write_output_on_failure=True,
+        output_content=b"partial-new",
+    )
+
+    success, error = build_converter(fake).convert_file(source, output, format_type)
+
+    assert success is False
+    assert error is not None
+    assert output.read_bytes() == b"existing"
+    assert source.read_bytes() == b"source"
+
+
+@pytest.mark.parametrize(
+    ("format_type", "suffix"),
+    [("DOCX", ".docx"), ("RTF", ".rtf"), ("ODT", ".odt"), ("TXT", ".txt")],
+)
+def test_single_file_format_rejects_empty_staged_output(
+    tmp_path: Path, format_type: str, suffix: str
+) -> None:
+    """E1: 임시 저장 결과가 비어 있으면 실패하고 기존 결과는 그대로 둔다."""
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / f"a{suffix}"
+    output.write_bytes(b"existing")
+    fake = FakeHwp(output_content=b"")
+
+    success, error = build_converter(fake).convert_file(source, output, format_type)
+
+    assert success is False
+    assert error is not None and "비어 있습니다" in error
+    assert output.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize(
+    ("format_type", "suffix"),
+    [("DOCX", ".docx"), ("RTF", ".rtf"), ("ODT", ".odt"), ("TXT", ".txt")],
+)
+def test_single_file_format_publishes_staged_output_once(
+    tmp_path: Path, format_type: str, suffix: str
+) -> None:
+    """E1: 성공 시 임시 저장 결과를 최종 경로에 한 번만 반영한다."""
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / f"a{suffix}"
+    fake = FakeHwp(output_content=b"new-data")
+    converter = build_converter(fake)
+
+    success, error = converter.convert_file(source, output, format_type)
+
+    assert success is True, error
+    assert output.read_bytes() == b"new-data"
+    assert converter.last_created_files == [output]
+    leftover = [path for path in tmp_path.iterdir() if path.is_dir()]
+    assert leftover == []
+
+
+def test_single_file_format_respects_overwrite_false(tmp_path: Path) -> None:
+    """E1: 덮어쓰기 미허용 시 기존 출력을 건드리지 않고 실패한다."""
+    source = tmp_path / "a.hwp"
+    source.write_bytes(b"source")
+    output = tmp_path / "a.docx"
+    output.write_bytes(b"existing")
+    fake = FakeHwp(output_content=b"new-data")
+    converter = build_converter(fake)
+    converter.set_single_overwrite(False)
+
+    success, error = converter.convert_file(source, output, "DOCX")
+
+    assert success is False
+    assert error is not None and "이미 파일이 있습니다" in error
+    assert output.read_bytes() == b"existing"
+    # ISSUE-001: Open 이후 거부 경로에서도 열린 문서를 버린다.
+    assert fake.clear_calls == [1]
+    assert fake.save_calls == []

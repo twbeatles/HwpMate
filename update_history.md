@@ -4,12 +4,21 @@
 
 ## 현재 상태
 
-- 앱 버전: `v9.2.7`
+- 앱 버전: `v9.2.8`
 - 주 엔트리포인트: `hwptopdf-hwpx_v4.py`
 - 빌드 설정: `hwp_converter.spec`
 - 정적 검사 기준: `pyrightconfig.json`
-- 배포 산출물: `dist/HWP변환기_v9.2.7.exe` (릴리즈: `HwpMate-v9.2.7.exe`)
+- 배포 산출물: `dist/HWP변환기_v9.2.8.exe` (릴리즈: `HwpMate-v9.2.8.exe`)
 - 보안 모듈 번들: `hwpmate/resources/security/FilePathCheckerModuleExample.dll`
+
+## 2026-12-12 단일 형식 스테이징·MCP 집계·CLI 계획·GUI 개선 (v9.2.8)
+
+- DOCX·RTF·ODT·TXT를 같은 볼륨 임시 위치에 저장한 뒤 검증하고 한 번만 반영합니다. 덮어쓰기 거부 시 열린 문서를 닫고, 빈 결과·무출력 실패에서 기존 결과를 보존합니다.
+- MCP는 파일별 CLI 종료 코드를 집계에 보존하고 보고서를 요청 입력·포맷·건수 합계와 대조합니다. 종료 코드 1과 성공 리포트의 충돌은 실패로 기록하고(`REPORT_MISMATCH`·`CLI_EXIT_MISMATCH`), 성공 행은 산출물 검증에서 확인합니다.
+- CLI에 `--dry-run`을 추가했습니다. 실행 없이 변환 대상·예상 출력·경고만 표시하고 `--report -` 지정 시 계획 JSON을 stdout으로 출력합니다.
+- GUI 사전 점검과 결과 창에 상태별 필터를 달고 차단 사유·원래 경로 표시, 표시 경로 복사, 실제 산출물 위치 열기, 재시도 전 출력 경로 확인을 넣었습니다.
+- 합성 배치 성능 기준선 `tools/hwp_bench.py`를 추가했습니다. 감사 지적 6건(문서 미종료·경고 중복·스테이징 길이 추정·dry-run timeout 안내·충돌 경고 제외·재시도 문구)을 수정했습니다.
+- 기본 테스트 482개 통과, 1개 건너뜀, pyright 오류 0건을 확인했습니다. 실제 한글 COM 검증은 전용 러너 절차로 남습니다.
 
 ## 2026-12-03 HWP/HWPX 저장 후속 개선
 

@@ -176,6 +176,13 @@ def execute_task(
     set_auxiliary_overwrite = getattr(converter, "set_auxiliary_overwrite", None)
     if uses_auxiliary_artifacts(options.format_type) and callable(set_auxiliary_overwrite):
         set_auxiliary_overwrite(options.overwrite)
+    set_single_overwrite = getattr(converter, "set_single_overwrite", None)
+    if (
+        options.format_type not in {"PDF", "HWP", "HWPX"}
+        and not uses_auxiliary_artifacts(options.format_type)
+        and callable(set_single_overwrite)
+    ):
+        set_single_overwrite(options.overwrite)
     success = False
     error: str | None = None
     reconnected = False

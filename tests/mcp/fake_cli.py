@@ -4,6 +4,8 @@
 ConversionSummary.to_json_dict() 형태의 보고서를 기록한다.
 동작은 환경 변수로 제어한다:
   HWPMATE_FAKECLI_MODE: ok(기본) | busy | noreport | sleep
+      | exit1success | exit1skipped | wronginput | wrongformat | extrarow
+      | norows | badstatus | nooutputs (종료 코드·집계 일치 테스트용)
   HWPMATE_FAKECLI_SLEEP: sleep 모드 대기 초
   HWPMATE_FAKECLI_FAIL_NAMES: 실패로 처리할 입력 basename 목록 (쉼표 구분)
   HWPMATE_FAKECLI_BUSY_NAMES / HWPMATE_FAKECLI_SLEEP_NAMES: 해당 입력에만 busy/sleep 적용
@@ -137,12 +139,43 @@ def main() -> int:
         },
         "tasks": [task],
     }
+    if mode == "wronginput":
+        task["input_file"] = str(input_path.parent / "other.hwp")
+    elif mode == "wrongformat":
+        payload["summary"]["format_type"] = "TXT"
+    elif mode == "extrarow":
+        payload["tasks"].append(dict(task))
+    elif mode == "norows":
+        payload["tasks"] = []
+    elif mode == "badstatus":
+        task["status"] = "완료됨"
+    elif mode == "nooutputs":
+        task["created_files"] = []
+        task["output_file"] = ""
+    elif mode == "exit1skipped":
+        # G-2: 비정상 종료 + 전부 건너뜀 리포트 (집계 0건 충돌).
+        task["status"] = "건너뜀"
+        task["detail"] = "already target format"
+        task["created_files"] = []
+        task["output_file"] = str(input_path)
+        payload["summary"]["success_count"] = 0
+        payload["summary"]["failed_count"] = 0
+        payload["summary"]["skipped_count"] = 1
+        payload["summary"]["canceled_count"] = 0
+    # ISSUE-005 테스트용: 충돌 리포트에 미검증 경고를 실을 수 있다.
+    injected_warning = os.environ.get("HWPMATE_FAKECLI_WARN", "")
+    if injected_warning:
+        payload["summary"]["warnings"] = [injected_warning]
     if args.report:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+    if mode in {"exit1success", "exit1skipped"}:
+        return 1
+    if mode in {"wronginput", "wrongformat", "extrarow", "norows", "badstatus"}:
+        return 0
     return 1 if failed else 0
 
 

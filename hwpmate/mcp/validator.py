@@ -67,6 +67,15 @@ def validate_job_outputs(
         if str(item.get("status", "")) != "성공":
             continue
         outputs = [Path(str(output)) for output in item.get("outputs", []) or [] if output]
+        if not outputs:
+            files.append(
+                {
+                    "path": str(item.get("input", "")),
+                    "verified": False,
+                    "reasons": ["성공 항목에 출력 경로가 없습니다"],
+                }
+            )
+            continue
         html_primary: set[Path] = set()
         if format_type == "HTML":
             roles = item.get("artifact_roles")

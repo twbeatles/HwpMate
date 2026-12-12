@@ -1,5 +1,7 @@
 # HwpMate 프로젝트 구조 정밀 분석 (기능 확장용)
 
+> **현행 안내 (2026-12-12):** 이 문서는 분석 당시의 기록이며, 제안 상태로 적힌 항목도 이후 구현된 것이 있다. MCP 사용법은 [docs/MCP.md](docs/MCP.md), [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md), [docs/MCP_SECURITY.md](docs/MCP_SECURITY.md), 변환 검증 절차는 [HWP_COM_SMOKE_TEST_CHECKLIST.md](HWP_COM_SMOKE_TEST_CHECKLIST.md), 변경 이력은 [update_history.md](update_history.md)를 따른다.
+
 ## 1. 분석 범위
 - 분석 일자: 2026-02-27
 - 보강 일자: 2026-03-10

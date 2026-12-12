@@ -32,6 +32,62 @@ def test_build_tasks_in_file_mode_skips_same_format_entries(tmp_path: Path) -> N
     assert plan.skipped_tasks[0].status == "건너뜀"
 
 
+def test_single_file_staging_path_length_warns(tmp_path: Path) -> None:
+    """ISSUE-003: 단일 형식 스테이징 추정 경로가 길면 경고한다."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.hwp").write_bytes(b"x")
+    out = tmp_path / ("d" * 160)
+    planner = TaskPlanner()
+    plan = planner.build_tasks(
+        is_folder_mode=True,
+        format_type="DOCX",
+        folder_path=str(src),
+        include_sub=False,
+        same_location=False,
+        output_path=str(out),
+        file_paths=[],
+        allow_missing_output=True,
+    )
+    assert any("임시 출력 경로가 긴 작업" in warning for warning in plan.warnings)
+    assert not out.exists()
+
+
+def test_build_tasks_allow_missing_output_is_dry_run_only(tmp_path: Path) -> None:
+    """E3: allow_missing_output=True일 때만 미존재 출력 폴더를 경고로 둔다."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.hwp").write_bytes(b"x")
+    out = tmp_path / "no-such-out"
+
+    planner = TaskPlanner()
+    with pytest.raises(ValueError, match="출력 폴더가 존재하지 않습니다"):
+        planner.build_tasks(
+            is_folder_mode=True,
+            format_type="PDF",
+            folder_path=str(src),
+            include_sub=False,
+            same_location=False,
+            output_path=str(out),
+            file_paths=[],
+        )
+    plan = planner.build_tasks(
+        is_folder_mode=True,
+        format_type="PDF",
+        folder_path=str(src),
+        include_sub=False,
+        same_location=False,
+        output_path=str(out),
+        file_paths=[],
+        allow_missing_output=True,
+    )
+    assert [task.output_file for task in plan.tasks] == [out / "a.pdf"]
+    assert any("실행 시 생성" in warning for warning in plan.warnings)
+    assert not out.exists()
+    # ISSUE-002: 미존재 폴더 경고는 폴더당 1회만 쌓인다.
+    assert sum("실행 시 생성" in warning for warning in plan.warnings) == 1
+
+
 def test_build_tasks_in_folder_mode_uses_cached_file_paths(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()

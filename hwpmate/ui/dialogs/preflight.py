@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QGroupBox,
     QHBoxLayout,
@@ -118,10 +119,24 @@ class PreflightDialog(QDialog):
 
         detail_group = QGroupBox("대상 상세")
         detail_layout = QVBoxLayout(detail_group)
+        self._blocked_reasons = {
+            id(task): reason for task, reason in self._blocked_tasks
+        }
+        self._detail_filter = QComboBox()
+        self._detail_filter.setToolTip(
+            "상태별로 대상 목록을 걸러봅니다 (차단 사유와 원래 경로 확인용)"
+        )
+        for label in self._filter_labels(plan):
+            self._detail_filter.addItem(label)
+        self._detail_filter.currentIndexChanged.connect(
+            lambda _index: self._refresh_detail_text(plan)
+        )
+        detail_layout.addWidget(self._detail_filter)
         detail_text = QTextEdit()
         detail_text.setReadOnly(True)
-        detail_text.setPlainText(self._build_detail_text(plan))
+        detail_text.setPlainText(self._build_detail_text(plan, "전체"))
         detail_layout.addWidget(detail_text)
+        self._detail_text = detail_text
         layout.addWidget(detail_group)
 
         btn_layout = QHBoxLayout()
@@ -160,28 +175,74 @@ class PreflightDialog(QDialog):
         self.excluded_tasks = list(self._blocked_tasks)
         self.accept()
 
-    def _build_detail_text(self, plan: PlannedConversion) -> str:
+    def _filter_labels(self, plan: PlannedConversion) -> list[str]:
+        """상태 필터 목록 (건수와 함께)."""
+        blocked = len(self._blocked_tasks)
+        ready = sum(
+            1 for task in plan.tasks if id(task) not in self._blocked_reasons
+        )
+        return [
+            f"전체 ({plan.total_requested})",
+            f"변환 예정 ({ready})",
+            f"건너뜀 ({plan.skipped_count})",
+            f"차단됨 ({blocked})",
+        ]
+
+    def _refresh_detail_text(self, plan: PlannedConversion) -> None:
+        category = self._detail_filter.currentText().split(" (")[0]
+        self._detail_text.setPlainText(self._build_detail_text(plan, category))
+
+    def filter_task_count(self, category: str) -> int:
+        """선택 분류의 행 수 (테스트·집계 대조용)."""
+        plan = getattr(self, "_plan_ref", None)
+        if plan is None:
+            return 0
+        return len(self._visible_tasks(plan, category))
+
+    def _visible_tasks(
+        self, plan: PlannedConversion, category: str
+    ) -> list[ConversionTask]:
+        if category == "변환 예정":
+            return [
+                task
+                for task in plan.tasks
+                if id(task) not in self._blocked_reasons
+            ]
+        if category == "건너뜀":
+            return list(plan.skipped_tasks)
+        if category == "차단됨":
+            return [task for task, _reason in self._blocked_tasks]
+        return list(plan.all_tasks)
+
+    def _build_detail_text(self, plan: PlannedConversion, category: str = "전체") -> str:
         """대상 상세. 대량 배치에서는 상위 N개만 표시해 UI freeze 를 줄인다.
 
         상세 목록에서는 존재 여부만 확인하고 open() 심층 읽기는 하지 않는다.
+        차단 행에는 식별된 사유와 원래 경로를 함께 표시한다.
         """
+        self._plan_ref = plan
         lines: list[str] = []
-        all_tasks = plan.all_tasks
-        total = len(all_tasks)
-        shown = all_tasks[:PREFLIGHT_DETAIL_MAX_TASKS]
+        visible = self._visible_tasks(plan, category)
+        total = len(visible)
+        shown = visible[:PREFLIGHT_DETAIL_MAX_TASKS]
 
         for index, task in enumerate(shown, start=1):
             try:
                 exists = task.input_file.is_file()
             except OSError:
                 exists = False
-            if task.status == "건너뜀":
+            reason = self._blocked_reasons.get(id(task))
+            if reason is not None:
+                action = "차단됨"
+            elif task.status == "건너뜀":
                 action = "건너뜀"
             else:
                 action = "변환 예정"
 
             lines.append(f"{index}. {task.input_file.name}")
             lines.append(f"   상태: {action}")
+            if reason is not None:
+                lines.append(f"   사유: {reason}")
             lines.append(f"   입력: {'존재' if exists else '없음'}")
             lines.append(f"   출력: {task.output_file}")
             if task.conflict_original_output_file is not None:
@@ -190,7 +251,7 @@ class PreflightDialog(QDialog):
                 )
             if task.status == "건너뜀":
                 lines.append(f"   사유: {task.detail}")
-            else:
+            elif reason is None:
                 lines.append(
                     f"   백업: {'사용' if plan.backup_enabled else '사용 안 함'}"
                 )
@@ -199,7 +260,7 @@ class PreflightDialog(QDialog):
         if total > PREFLIGHT_DETAIL_MAX_TASKS:
             lines.append(
                 f"... 외 {total - PREFLIGHT_DETAIL_MAX_TASKS}개 항목은 목록에서 생략했습니다 "
-                f"(전체 {total}개)."
+                f"(전체 {total}개, 분류: {category})."
             )
 
         return "\n".join(lines).strip() or "대상 없음"

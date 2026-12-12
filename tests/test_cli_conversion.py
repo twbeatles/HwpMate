@@ -419,3 +419,150 @@ def test_cli_owned_pids_option_is_optional(
     _patch_cli(monkeypatch, script=[True])
     assert _run_cli_conversion(_parse_args(["--input", str(doc), "--no-backup"])) == 0
     assert not list(tmp_path.glob("*.pids.json"))
+
+
+def test_cli_dry_run_matches_planner_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """E3: 계획만 실행하면 출력·백업·체크포인트·COM을 건드리지 않는다."""
+    import json
+
+    import hwpmate.app as app_module
+
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    (src / "a.hwp").write_bytes(b"dummy")
+    (src / "sub" / "한글 문서.hwp").write_bytes(b"dummy")
+    out = tmp_path / "out"
+    report = tmp_path / "plan.json"
+    checkpoint = tmp_path / "resume.jsonl"
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("dry-run에서는 호출 금지")
+
+    monkeypatch.setattr(app_module, "HWPConverter", _boom)
+    monkeypatch.setattr(app_module, "SingleInstanceLock", _boom)
+    monkeypatch.setattr(app_module, "PYWIN32_AVAILABLE", False)
+
+    args = _parse_args(
+        [
+            "--input", str(src), "--format", "PDF", "--output", str(out),
+            "--recursive", "--dry-run", "--report", str(report),
+            "--checkpoint", str(checkpoint),
+        ]
+    )
+    assert _run_cli_conversion(args) == 0
+    assert not out.exists()
+    assert not checkpoint.exists()
+    assert list(tmp_path.rglob("backup")) == []
+
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["summary"]["format_type"] == "PDF"
+    assert payload["summary"]["total_requested"] == 2
+    # ISSUE-002: 2건 계획에서도 미존재 폴더 경고는 1건이다.
+    assert sum("실행 시 생성" in w for w in payload["summary"]["warnings"]) == 1
+    planned = {
+        (task["input_file"], task["output_file"]) for task in payload["tasks"]
+    }
+    assert planned == {
+        (str(src / "a.hwp"), str(out / "a.pdf")),
+        (str(src / "sub" / "한글 문서.hwp"), str(out / "sub" / "한글 문서.pdf")),
+    }
+    assert {task["status"] for task in payload["tasks"]} == {"대기"}
+
+    text = capsys.readouterr().out
+    assert "dry-run" in text
+    assert "다시 조정될 수 있습니다" in text
+    assert "--checkpoint는 실행 전용" in text
+
+
+def test_cli_dry_run_with_timeout_announces_no_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """ISSUE-004: --dry-run --timeout이면 감독 미적용을 알리고 실행하지 않는다."""
+    import hwpmate.app as app_module
+
+    monkeypatch.setattr(app_module, "PYWIN32_AVAILABLE", False)
+    called: list = []
+    monkeypatch.setattr(
+        app_module, "_run_timed_cli", lambda *a, **k: called.append(1) or 99
+    )
+    doc = tmp_path / "a.hwp"
+    doc.write_bytes(b"dummy")
+
+    ret = app_module.main(["--input", str(doc), "--dry-run", "--timeout", "5"])
+
+    assert ret == 0
+    assert called == []
+    assert "--timeout을 적용하지 않습니다" in capsys.readouterr().out
+
+
+def test_cli_dry_run_stdout_json_reports_plan_without_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """G-1: --report - 지정 시 계획 JSON을 stdout으로 출력한다."""
+    import json
+
+    import hwpmate.app as app_module
+
+    monkeypatch.setattr(app_module, "PYWIN32_AVAILABLE", False)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.hwp").write_bytes(b"dummy")
+
+    args = _parse_args(
+        ["--input", str(src), "--format", "PDF", "--dry-run", "--report", "-"]
+    )
+    assert _run_cli_conversion(args) == 0
+    payload = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert payload["summary"]["format_type"] == "PDF"
+    assert payload["summary"]["total_requested"] == 1
+    assert payload["tasks"][0]["status"] == "대기"
+    assert list(tmp_path.iterdir()) == [src]
+
+
+def test_cli_dry_run_existing_output_is_renamed_not_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """경합: 실행 중 생긴 기존 출력과 겹쳐도 계획은 이름 변경으로 피한다."""
+    import json
+
+    import hwpmate.app as app_module
+
+    monkeypatch.setattr(app_module, "PYWIN32_AVAILABLE", False)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.hwp").write_bytes(b"dummy")
+    out = tmp_path / "out"
+    out.mkdir()
+    deployed = out / "a.pdf"
+    deployed.write_bytes(b"deployed")
+
+    args = _parse_args(
+        ["--input", str(src), "--format", "PDF", "--output", str(out), "--dry-run",
+         "--report", str(tmp_path / "plan.json")]
+    )
+    assert _run_cli_conversion(args) == 0
+    payload = json.loads((tmp_path / "plan.json").read_text(encoding="utf-8"))
+    assert payload["tasks"][0]["output_file"].endswith("a (1).pdf")
+    assert deployed.read_bytes() == b"deployed"
+
+
+def test_cli_dry_run_missing_output_folder_reports_without_creating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """E3: 출력 폴더 미존재는 만들지 않고 계획+경고로 알린다."""
+    import hwpmate.app as app_module
+
+    monkeypatch.setattr(app_module, "PYWIN32_AVAILABLE", False)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.hwp").write_bytes(b"dummy")
+    out = tmp_path / "no-such-out"
+
+    args = _parse_args(
+        ["--input", str(src), "--format", "PDF", "--output", str(out), "--dry-run"]
+    )
+    assert _run_cli_conversion(args) == 0
+    assert not out.exists()
+    assert "실행 시 생성" in capsys.readouterr().out
